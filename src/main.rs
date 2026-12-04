@@ -606,6 +606,138 @@ fn warmup_worker(src_slot: String, shared_state: Arc<Mutex<Value>>, allow_login_
     WARMUP_BUSY.store(false, Ordering::SeqCst);
 }
 
+fn warmup_single_slot(slot: &str, shared_state: &Arc<Mutex<Value>>, source_prefix: &str) {
+    let auth = read_auth_fast(slot);
+    if !auth.logged_in || auth.org_id.is_empty() {
+        return;
+    }
+    let now = now_ts();
+    let skip = if let Ok(st) = shared_state.lock() {
+        let ws_ok = st
+            .get("window_sync")
+            .and_then(|m| m.get(&auth.org_id))
+            .and_then(|e| e.get("expires_at"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+            > now;
+        let cd_ok = st
+            .get("org_cooldowns")
+            .and_then(|m| m.get(&auth.org_id))
+            .and_then(|e| e.get("until"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+            > now;
+        ws_ok || cd_ok
+    } else {
+        true
+    };
+    if skip {
+        return;
+    }
+
+    log(&format!(
+        "[부팅 타이머 시작] 계정('{}', {})에 Haiku-Low 1글자 호출 전송...",
+        auth.org_name, slot
+    ));
+    let (ok, out) = ping_haiku_low(slot);
+    if ok {
+        let mut exp_hhmm = String::new();
+        if let Ok(mut st) = shared_state.lock() {
+            mark_window_active(
+                &mut st,
+                &auth.org_id,
+                &auth.org_name,
+                &format!("{}({})", source_prefix, slot),
+            );
+            if let Some(s) = st
+                .get("window_sync")
+                .and_then(|m| m.get(&auth.org_id))
+                .and_then(|e| e.get("expires_str"))
+                .and_then(|x| x.as_str())
+            {
+                if s.len() >= 16 {
+                    exp_hhmm = s[11..16].to_string();
+                }
+            }
+        }
+        log(&format!(
+            "[부팅 타이머 시작] 성공! '{}' 5시간 타이머 시작됨 (초기화 예정 ~ {})",
+            auth.org_name, exp_hhmm
+        ));
+    } else if contains_limit_pattern(&out) {
+        let until_ts = parse_cooldown_until(&out);
+        let until_str = fmt_local(until_ts);
+        if let Ok(mut st) = shared_state.lock() {
+            if let Some(cds) = st.as_obj_mut().and_then(|o| o.get_mut("org_cooldowns")).and_then(|v| v.as_obj_mut()) {
+                let mut e = BTreeMap::new();
+                e.insert("orgName".into(), Value::Str(auth.org_name.clone()));
+                e.insert("until".into(), Value::Num(until_ts));
+                e.insert("until_str".into(), Value::Str(until_str.clone()));
+                e.insert("reason".into(), Value::Str(out.chars().take(160).collect()));
+                cds.insert(auth.org_id.clone(), Value::Obj(e));
+            }
+            save_state_locked(&mut st);
+        }
+        log(&format!(
+            "[부팅 타이머 시작] '{}' 계정이 이전 한도 쿨다운 중입니다 ({} 해제 후 자동 시작 예정)",
+            auth.org_name, until_str
+        ));
+    } else {
+        log(&format!(
+            "[부팅 타이머 시작] Haiku-Low 호출 실패 ({}): {}",
+            slot,
+            out.chars().take(160).collect::<String>()
+        ));
+    }
+}
+
+fn trigger_boot_warmup_both(shared_state: &Arc<Mutex<Value>>) {
+    let st = Arc::clone(shared_state);
+    thread::spawn(move || {
+        // 재부팅 직후 네트워크가 올라올 수 있도록 짧게 대기
+        thread::sleep(std::time::Duration::from_secs(3));
+        let mut started_orgs = Vec::new();
+        for slot in ["default", "alt"] {
+            let before = read_auth_fast(slot);
+            if before.logged_in && !before.org_id.is_empty() {
+                let had_active = st
+                    .lock()
+                    .ok()
+                    .and_then(|s| {
+                        s.get("window_sync")
+                            .and_then(|m| m.get(&before.org_id))
+                            .and_then(|e| e.get("expires_at"))
+                            .and_then(|x| x.as_f64())
+                    })
+                    .unwrap_or(0.0)
+                    > now_ts();
+                warmup_single_slot(slot, &st, "boot_haiku_warmup");
+                let now_active = st
+                    .lock()
+                    .ok()
+                    .and_then(|s| {
+                        s.get("window_sync")
+                            .and_then(|m| m.get(&before.org_id))
+                            .and_then(|e| e.get("expires_at"))
+                            .and_then(|x| x.as_f64())
+                    })
+                    .unwrap_or(0.0)
+                    > now_ts();
+                if !had_active && now_active {
+                    started_orgs.push(before.org_name);
+                }
+            }
+        }
+        if !started_orgs.is_empty() {
+            notify(
+                "Claude 부팅 5시간 타이머 자동 시작",
+                &format!("{} 계정에 Haiku-Low 호출을 보내 5시간 타이머를 바로 시작했습니다.", started_orgs.join(", ")),
+                false,
+            );
+        }
+    });
+}
+
 fn trigger_warmup_async(src_slot: &str, shared_state: &Arc<Mutex<Value>>, allow_login_prompt: bool) {
     if WARMUP_BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
@@ -1118,7 +1250,8 @@ fn run_daemon() -> i32 {
         save_state_locked(&mut st);
     }
 
-    log("claude-auto-failover Rust(inotify) 데몬 시작 완료 (유휴 CPU 0% · 평상시 서브프로세스 0회)");
+    log("claude-auto-failover Rust(inotify) 데몬 시작 완료 (유휴 CPU 0% · 평상시 서브프로세스 0회 · 부팅 시 양쪽 계정 자동 워밍업)");
+    trigger_boot_warmup_both(&shared_state);
 
     loop {
         // 30초 타임아웃 커널 블로킹 대기 (이벤트 없으면 CPU 0%)

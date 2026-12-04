@@ -6,7 +6,7 @@
 
 - **초경량 상주 데몬**: Linux 커널 `inotify` + `poll` 이벤트 대기로 유휴 시 CPU `0%`, 상주 메모리 `~1.5~2.5 MB` 수준 유지
 - **평상시 서브프로세스 스폰 `0회`**: 로컬 메타파일(`.claude.json`, `.credentials.json`)을 직접 판독해 불필요한 CLI 호출 스파이크 제거
-- **5시간 한도 타이머 동시 시작**: 한쪽 계정에서 첫 세션이 실행되면 반대편 계정에 `Haiku-Low` 1글자 호출(`--no-session-persistence`)을 1회 전송해 두 계정의 5시간 초기화 시계를 함께 출발
+- **부팅 시 양쪽 계정 5시간 타이머 즉시 시작**: PC 재부팅(로그인) 직후 개인·팀 두 계정 모두 5시간 타이머가 비어 있으면 즉시 `Haiku-Low` 1글자 호출(`--no-session-persistence`)을 보내 두 계정의 5시간 초기화 시계를 바로 출발
 - **무인 자동 전환 & 터미널 창 자동 연결**: `5-hour limit` / `weekly limit` 감지 시 반대편 슬롯으로 동일 세션을 `--resume`하고 `gnome-terminal` 창을 자동으로 띄워 `claude attach`까지 연결
 
 ## 빌드 및 설치
