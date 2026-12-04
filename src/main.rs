@@ -262,13 +262,14 @@ fn read_auth_fast(slot: &str) -> AuthInfo {
                 if let Some(s) = oa.get("emailAddress").and_then(|x| x.as_str()) {
                     info.email = s.to_string();
                 }
-                if let Some(s) = oa.get("organizationUuid").and_then(|x| x.as_str()) {
-                    if !s.is_empty() {
-                        info.org_id = s.to_string();
-                    }
+                let cfg_org_id = oa.get("organizationUuid").and_then(|x| x.as_str()).unwrap_or("");
+                if info.org_id.is_empty() && !cfg_org_id.is_empty() {
+                    info.org_id = cfg_org_id.to_string();
                 }
-                if let Some(s) = oa.get("organizationName").and_then(|x| x.as_str()) {
-                    info.org_name = s.to_string();
+                if cfg_org_id.is_empty() || cfg_org_id == info.org_id {
+                    if let Some(s) = oa.get("organizationName").and_then(|x| x.as_str()) {
+                        info.org_name = s.to_string();
+                    }
                 }
                 if info.sub_type.is_empty() {
                     if let Some(s) = oa.get("organizationType").and_then(|x| x.as_str()) {
@@ -280,7 +281,11 @@ fn read_auth_fast(slot: &str) -> AuthInfo {
     }
 
     if info.org_name.is_empty() {
-        info.org_name = slot.to_string();
+        info.org_name = if !info.sub_type.is_empty() {
+            format!("{}({})", slot, info.sub_type)
+        } else {
+            slot.to_string()
+        };
     }
     info
 }
