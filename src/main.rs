@@ -18,7 +18,8 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FIVE_HOURS_SEC: f64 = 5.0 * 3600.0;
-const LOGIN_PROMPT_RETRY_SEC: f64 = 6.0 * 3600.0;
+const AGY_GEMINI_KEY: &str = "agy-gemini";
+const AGY_GEMINI_NAME: &str = "Antigravity Gemini";
 
 const SHARED_ITEMS: &[&str] = &[
     "projects",
@@ -41,6 +42,7 @@ const LIMIT_NEEDLES: &[&str] = &[
 ];
 
 static WARMUP_BUSY: AtomicBool = AtomicBool::new(false);
+static AGY_SELF_PING: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 struct Tm {
@@ -102,19 +104,31 @@ fn fmt_local(ts: f64) -> String {
 }
 
 fn home_dir() -> PathBuf {
-    PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/home/pa12".into()))
+    PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
 
-fn claude_bin() -> String {
-    home_dir().join(".local/bin/claude").to_string_lossy().into_owned()
+fn which_bin(name: &str) -> Option<PathBuf> {
+    let local = home_dir().join(".local/bin").join(name);
+    if local.is_file() {
+        return Some(local);
+    }
+    let path_var = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    for dir in path_var.split(':') {
+        let p = Path::new(dir).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
-fn agy_bin() -> PathBuf {
-    home_dir().join(".local/bin/agy")
+fn claude_bin_opt() -> Option<PathBuf> {
+    which_bin("claude")
 }
 
-const AGY_GEMINI_KEY: &str = "agy-gemini";
-const AGY_GEMINI_NAME: &str = "Antigravity Gemini";
+fn agy_bin_opt() -> Option<PathBuf> {
+    which_bin("agy")
+}
 
 fn default_dir() -> PathBuf {
     home_dir().join(".claude")
@@ -124,8 +138,12 @@ fn alt_dir() -> PathBuf {
     home_dir().join(".claude-profiles/alt")
 }
 
-fn projects_dir() -> PathBuf {
+fn claude_projects_dir() -> PathBuf {
     default_dir().join("projects")
+}
+
+fn agy_brain_dir() -> PathBuf {
+    home_dir().join(".gemini/antigravity/brain")
 }
 
 fn state_dir() -> PathBuf {
@@ -147,17 +165,6 @@ fn log(msg: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file()) {
         let _ = writeln!(f, "{}", line);
     }
-}
-
-fn which_bin(name: &str) -> Option<PathBuf> {
-    let path_var = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    for dir in path_var.split(':') {
-        let p = Path::new(dir).join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
 }
 
 fn notify(title: &str, body: &str, critical: bool) {
@@ -198,6 +205,9 @@ fn configure_slot_cmd(cmd: &mut Command, slot: &str) {
 }
 
 fn ensure_alt_profile() {
+    if !default_dir().exists() && claude_bin_opt().is_none() {
+        return;
+    }
     let ad = alt_dir();
     let _ = fs::create_dir_all(&ad);
     let _ = fs::set_permissions(&ad, fs::Permissions::from_mode(0o700));
@@ -223,6 +233,7 @@ fn ensure_alt_profile() {
 
 #[derive(Debug, Clone, Default)]
 struct AuthInfo {
+    installed: bool,
     logged_in: bool,
     email: String,
     org_id: String,
@@ -230,17 +241,22 @@ struct AuthInfo {
     sub_type: String,
 }
 
-/// 로컬 메타파일만 직접 읽어 0 서브프로세스·0 KB 스파이크로 인증 상태 판별.
-/// 토큰 원문은 절대 로그/출력하지 않음.
+/// 로컬 메타파일만 직접 읽어 0 서브프로세스로 인증 상태 판별.
+/// Claude 미설치이거나 해당 슬롯 미로그인 시 에러 없이 `logged_in = false` 반환.
 fn read_auth_fast(slot: &str) -> AuthInfo {
+    let mut info = AuthInfo {
+        installed: claude_bin_opt().is_some(),
+        ..AuthInfo::default()
+    };
+    if !info.installed {
+        return info;
+    }
     ensure_alt_profile();
     let (cfg_path, cred_path) = if slot == "alt" {
         (alt_dir().join(".claude.json"), alt_dir().join(".credentials.json"))
     } else {
         (home_dir().join(".claude.json"), default_dir().join(".credentials.json"))
     };
-
-    let mut info = AuthInfo::default();
 
     if let Ok(raw) = fs::read_to_string(&cred_path) {
         if let Ok(v) = json::parse(&raw) {
@@ -306,7 +322,6 @@ fn load_state() -> Value {
                 obj.entry("handled_events".into()).or_insert_with(|| Value::Arr(Vec::new()));
                 obj.entry("org_cooldowns".into()).or_insert_with(|| Value::Obj(BTreeMap::new()));
                 obj.entry("window_sync".into()).or_insert_with(|| Value::Obj(BTreeMap::new()));
-                obj.entry("last_login_prompt_ts".into()).or_insert(Value::Num(0.0));
                 return v;
             }
         }
@@ -316,7 +331,6 @@ fn load_state() -> Value {
     m.insert("handled_events".into(), Value::Arr(Vec::new()));
     m.insert("org_cooldowns".into(), Value::Obj(BTreeMap::new()));
     m.insert("window_sync".into(), Value::Obj(BTreeMap::new()));
-    m.insert("last_login_prompt_ts".into(), Value::Num(0.0));
     Value::Obj(m)
 }
 
@@ -403,8 +417,14 @@ fn mark_window_active(st: &mut Value, org_id: &str, org_name: &str, source: &str
     }
     let now = now_ts();
     if let Some(ws) = st.as_obj_mut().and_then(|o| o.get_mut("window_sync")).and_then(|v| v.as_obj_mut()) {
-        if let Some(cur) = ws.get(org_id) {
-            if cur.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > now {
+        if let Some(cur) = ws.get_mut(org_id).and_then(|v| v.as_obj_mut()) {
+            let cur_exp = cur.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if cur_exp > now {
+                // 이미 가동 중인 창에서 실제 대화가 일어난 경우 source 표기만 실제 활동으로 승격
+                if source.starts_with("active_session") {
+                    cur.insert("source".into(), Value::Str(source.into()));
+                    save_state_locked(st);
+                }
                 return;
             }
         }
@@ -427,7 +447,10 @@ fn contains_limit_pattern(s: &str) -> bool {
 }
 
 fn ping_haiku_low(slot: &str) -> (bool, String) {
-    let mut cmd = Command::new(claude_bin());
+    let Some(bin) = claude_bin_opt() else {
+        return (false, "claude CLI not installed".into());
+    };
+    let mut cmd = Command::new(bin);
     configure_slot_cmd(&mut cmd, slot);
     cmd.args([
         "-p",
@@ -463,13 +486,13 @@ fn ping_haiku_low(slot: &str) -> (bool, String) {
 }
 
 fn ping_agy_gemini_low() -> (bool, String) {
-    let bin = agy_bin();
-    if !bin.is_file() {
-        return (false, "agy CLI not found".into());
-    }
+    let Some(bin) = agy_bin_opt() else {
+        return (false, "agy CLI not installed".into());
+    };
     let cur_path = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let local_bin = home_dir().join(".local/bin");
 
+    AGY_SELF_PING.store(true, Ordering::SeqCst);
     let mut cmd = Command::new(&bin);
     cmd.env("PATH", format!("{}:{}", local_bin.display(), cur_path))
         .args([
@@ -486,7 +509,7 @@ fn ping_agy_gemini_low() -> (bool, String) {
             "30s",
         ]);
 
-    match cmd.output() {
+    let res = match cmd.output() {
         Ok(out) => {
             let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -505,7 +528,6 @@ fn ping_agy_gemini_low() -> (bool, String) {
                 }
             }
 
-            // 사이드바에 워밍업용 '.' 임시 대화가 남지 않도록 즉시 삭제
             if let Some(cid) = conv_id {
                 let _ = Command::new(&bin)
                     .env("PATH", format!("{}:{}", local_bin.display(), cur_path))
@@ -518,11 +540,112 @@ fn ping_agy_gemini_low() -> (bool, String) {
             (status_ok, combined)
         }
         Err(e) => (false, e.to_string()),
+    };
+    AGY_SELF_PING.store(false, Ordering::SeqCst);
+    res
+}
+
+fn warmup_claude_slot(slot: &str, shared_state: &Arc<Mutex<Value>>, source_prefix: &str, send_toast: bool) -> bool {
+    let auth = read_auth_fast(slot);
+    // Claude가 미설치이거나 해당 슬롯이 비어 있으면(단일 계정 환경 등) 팝업이나 오류 없이 조용히 생략
+    if !auth.installed || !auth.logged_in || auth.org_id.is_empty() {
+        return false;
+    }
+    let now = now_ts();
+    let skip = if let Ok(st) = shared_state.lock() {
+        let ws_ok = st
+            .get("window_sync")
+            .and_then(|m| m.get(&auth.org_id))
+            .and_then(|e| e.get("expires_at"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+            > now;
+        let cd_ok = st
+            .get("org_cooldowns")
+            .and_then(|m| m.get(&auth.org_id))
+            .and_then(|e| e.get("until"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+            > now;
+        ws_ok || cd_ok
+    } else {
+        true
+    };
+    if skip {
+        return false;
+    }
+
+    log(&format!(
+        "[타이머 동기화] Claude 계정('{}', {})에 Haiku-Low 1글자 호출 전송...",
+        auth.org_name, slot
+    ));
+    let (ok, out) = ping_haiku_low(slot);
+    if ok {
+        let mut exp_hhmm = String::new();
+        if let Ok(mut st) = shared_state.lock() {
+            mark_window_active(
+                &mut st,
+                &auth.org_id,
+                &auth.org_name,
+                &format!("{}({})", source_prefix, slot),
+            );
+            if let Some(s) = st
+                .get("window_sync")
+                .and_then(|m| m.get(&auth.org_id))
+                .and_then(|e| e.get("expires_str"))
+                .and_then(|x| x.as_str())
+            {
+                if s.len() >= 16 {
+                    exp_hhmm = s[11..16].to_string();
+                }
+            }
+        }
+        log(&format!(
+            "[타이머 동기화] 성공! '{}' 5시간 한도 타이머 시작됨 (초기화 예정 ~ {})",
+            auth.org_name, exp_hhmm
+        ));
+        if send_toast {
+            notify(
+                "Claude 5시간 타이머 동기화 완료",
+                &format!(
+                    "예비 계정({})에 Haiku-Low 호출 1회를 보내 5시간 타이머를 함께 시작했습니다 (~{} 초기화).",
+                    auth.org_name, exp_hhmm
+                ),
+                false,
+            );
+        }
+        true
+    } else if contains_limit_pattern(&out) {
+        let until_ts = parse_cooldown_until(&out);
+        let until_str = fmt_local(until_ts);
+        if let Ok(mut st) = shared_state.lock() {
+            if let Some(cds) = st.as_obj_mut().and_then(|o| o.get_mut("org_cooldowns")).and_then(|v| v.as_obj_mut()) {
+                let mut e = BTreeMap::new();
+                e.insert("orgName".into(), Value::Str(auth.org_name.clone()));
+                e.insert("until".into(), Value::Num(until_ts));
+                e.insert("until_str".into(), Value::Str(until_str.clone()));
+                e.insert("reason".into(), Value::Str(out.chars().take(160).collect()));
+                cds.insert(auth.org_id.clone(), Value::Obj(e));
+            }
+            save_state_locked(&mut st);
+        }
+        log(&format!(
+            "[타이머 동기화] '{}' 계정이 이전 한도 쿨다운 중입니다 ({} 해제 후 자동 시작 예정)",
+            auth.org_name, until_str
+        ));
+        false
+    } else {
+        log(&format!(
+            "[타이머 동기화] Claude Haiku-Low 호출 실패 ({}): {}",
+            slot,
+            out.chars().take(160).collect::<String>()
+        ));
+        false
     }
 }
 
 fn warmup_agy_gemini(shared_state: &Arc<Mutex<Value>>, source_label: &str, send_toast: bool) -> bool {
-    if !agy_bin().is_file() {
+    if agy_bin_opt().is_none() {
         return false;
     }
     let now = now_ts();
@@ -579,336 +702,134 @@ fn warmup_agy_gemini(shared_state: &Arc<Mutex<Value>>, source_label: &str, send_
         }
         true
     } else {
+        // 미로그인/한도 초과 시 무한 재시도 방지를 위해 60분 백오프 기록
         let lower = out.to_ascii_lowercase();
-        if lower.contains("quota") || lower.contains("limit") || lower.contains("exhausted") {
-            let until_ts = now_ts() + 20.0 * 60.0;
-            let until_str = fmt_local(until_ts);
-            if let Ok(mut st) = shared_state.lock() {
-                if let Some(cds) = st.as_obj_mut().and_then(|o| o.get_mut("org_cooldowns")).and_then(|v| v.as_obj_mut()) {
-                    let mut e = BTreeMap::new();
-                    e.insert("orgName".into(), Value::Str(AGY_GEMINI_NAME.into()));
-                    e.insert("until".into(), Value::Num(until_ts));
-                    e.insert("until_str".into(), Value::Str(until_str.clone()));
-                    e.insert("reason".into(), Value::Str(out.chars().take(160).collect()));
-                    cds.insert(AGY_GEMINI_KEY.into(), Value::Obj(e));
-                }
-                save_state_locked(&mut st);
-            }
-            log(&format!(
-                "[타이머 동기화] Antigravity Gemini 한도 쿨다운 대기 (~{})",
-                until_str
-            ));
+        let backoff_sec = if lower.contains("auth") || lower.contains("login") || lower.contains("sign in") {
+            6.0 * 3600.0
         } else {
-            log(&format!(
-                "[타이머 동기화] Antigravity Gemini 호출 실패: {}",
-                out.chars().take(160).collect::<String>()
-            ));
+            20.0 * 60.0
+        };
+        let until_ts = now_ts() + backoff_sec;
+        let until_str = fmt_local(until_ts);
+        if let Ok(mut st) = shared_state.lock() {
+            if let Some(cds) = st.as_obj_mut().and_then(|o| o.get_mut("org_cooldowns")).and_then(|v| v.as_obj_mut()) {
+                let mut e = BTreeMap::new();
+                e.insert("orgName".into(), Value::Str(AGY_GEMINI_NAME.into()));
+                e.insert("until".into(), Value::Num(until_ts));
+                e.insert("until_str".into(), Value::Str(until_str.clone()));
+                e.insert("reason".into(), Value::Str(out.chars().take(160).collect()));
+                cds.insert(AGY_GEMINI_KEY.into(), Value::Obj(e));
+            }
+            save_state_locked(&mut st);
         }
+        log(&format!(
+            "[타이머 동기화] Antigravity Gemini 워밍업 보류 (~{} 까지 대기): {}",
+            until_str,
+            out.chars().take(120).collect::<String>()
+        ));
         false
     }
 }
 
-fn run_login_browser(slot: &str) {
-    let mut cmd = Command::new(claude_bin());
-    configure_slot_cmd(&mut cmd, slot);
-    cmd.args(["auth", "login", "--claudeai"]);
-    let _ = cmd.status();
-}
-
-fn warmup_worker(src_slot: String, shared_state: Arc<Mutex<Value>>, allow_login_prompt: bool) {
-    let src_auth = read_auth_fast(&src_slot);
-    if src_auth.logged_in && !src_auth.org_id.is_empty() {
-        if let Ok(mut st) = shared_state.lock() {
-            mark_window_active(
-                &mut st,
-                &src_auth.org_id,
-                &src_auth.org_name,
-                &format!("active_session({})", src_slot),
-            );
-        }
-    }
-
-    let dst_slot = if src_slot == "default" { "alt" } else { "default" };
-    let mut dst_auth = read_auth_fast(dst_slot);
-
-    // Antigravity Gemini 5시간 타이머도 비어 있으면 함께 시작
-    warmup_agy_gemini(&shared_state, "session_sync(gemini-hydrogen-low)", true);
-
-    let same_org = !src_auth.org_id.is_empty() && dst_auth.org_id == src_auth.org_id;
-    if !dst_auth.logged_in || same_org {
-        let should_prompt = if allow_login_prompt {
-            if let Ok(mut st) = shared_state.lock() {
-                let last = st.get("last_login_prompt_ts").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                let now = now_ts();
-                if now - last >= LOGIN_PROMPT_RETRY_SEC {
-                    if let Some(o) = st.as_obj_mut() {
-                        o.insert("last_login_prompt_ts".into(), Value::Num(now));
-                    }
-                    save_state_locked(&mut st);
-                    true
-                } else {
-                    false
+/// 활성 소스에 맞춰 나머지 설치·로그인된 모든 대상(Claude 슬롯들 + Antigravity)을 워밍업.
+/// 없는 도구나 로그인되지 않은 슬롯은 팝업 없이 조용히 건너뜀.
+fn sync_all_companions(origin: String, shared_state: Arc<Mutex<Value>>) {
+    match origin.as_str() {
+        "default" | "alt" => {
+            let src_auth = read_auth_fast(&origin);
+            if src_auth.installed && src_auth.logged_in && !src_auth.org_id.is_empty() {
+                if let Ok(mut st) = shared_state.lock() {
+                    mark_window_active(
+                        &mut st,
+                        &src_auth.org_id,
+                        &src_auth.org_name,
+                        &format!("active_session({})", origin),
+                    );
                 }
-            } else {
-                false
             }
-        } else {
-            false
-        };
-
-        if !should_prompt {
-            WARMUP_BUSY.store(false, Ordering::SeqCst);
-            return;
+            let other = if origin == "default" { "alt" } else { "default" };
+            let other_auth = read_auth_fast(other);
+            // 반대 슬롯이 실제로 다른 조직으로 로그인되어 있을 때만 호출 (1계정만 쓰는 경우 조용히 생략)
+            if other_auth.logged_in && !other_auth.org_id.is_empty() && other_auth.org_id != src_auth.org_id {
+                warmup_claude_slot(other, &shared_state, "haiku_low_warmup", true);
+            }
+            warmup_agy_gemini(&shared_state, "session_sync(gemini-hydrogen-low)", true);
         }
-        log(&format!("[타이머 동기화] 예비 슬롯('{}') 최초 1회 로그인 창 오픈", dst_slot));
-        notify(
-            "Claude 5시간 타이머 동시 시작 — 예비 계정 등록",
-            "열린 Chrome 창에서 반대편 계정(개인 Pro 또는 Team)을 1회 로그인해 주시면 앞으로 두 계정의 5시간 한도 타이머가 자동으로 함께 시작됩니다.",
-            false,
-        );
-        run_login_browser(dst_slot);
-        dst_auth = read_auth_fast(dst_slot);
-        if !dst_auth.logged_in || (!src_auth.org_id.is_empty() && dst_auth.org_id == src_auth.org_id) {
-            log(&format!("[타이머 동기화] 예비 슬롯('{}') 로그인이 미완료되었거나 동일 조직이어서 대기합니다.", dst_slot));
-            WARMUP_BUSY.store(false, Ordering::SeqCst);
-            return;
-        }
-    }
-
-    let now = now_ts();
-    let skip = if let Ok(st) = shared_state.lock() {
-        let ws_ok = st
-            .get("window_sync")
-            .and_then(|m| m.get(&dst_auth.org_id))
-            .and_then(|e| e.get("expires_at"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0)
-            > now;
-        let cd_ok = st
-            .get("org_cooldowns")
-            .and_then(|m| m.get(&dst_auth.org_id))
-            .and_then(|e| e.get("until"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0)
-            > now;
-        ws_ok || cd_ok
-    } else {
-        true
-    };
-
-    if skip {
-        WARMUP_BUSY.store(false, Ordering::SeqCst);
-        return;
-    }
-
-    log(&format!(
-        "[타이머 동기화] 첫 세션 감지 → 예비 계정('{}', {})에 Haiku-Low 1글자 호출 전송...",
-        dst_auth.org_name, dst_slot
-    ));
-    let (ok, out) = ping_haiku_low(dst_slot);
-    if ok {
-        let mut exp_hhmm = String::new();
-        if let Ok(mut st) = shared_state.lock() {
-            mark_window_active(
-                &mut st,
-                &dst_auth.org_id,
-                &dst_auth.org_name,
-                &format!("haiku_low_warmup({})", dst_slot),
-            );
-            if let Some(s) = st
-                .get("window_sync")
-                .and_then(|m| m.get(&dst_auth.org_id))
-                .and_then(|e| e.get("expires_str"))
-                .and_then(|x| x.as_str())
-            {
-                if s.len() >= 16 {
-                    exp_hhmm = s[11..16].to_string();
+        "agy" => {
+            if agy_bin_opt().is_some() {
+                if let Ok(mut st) = shared_state.lock() {
+                    mark_window_active(&mut st, AGY_GEMINI_KEY, AGY_GEMINI_NAME, "active_session(agy)");
+                }
+            }
+            // 로그인된 Claude 슬롯들(0개, 1개, 2개 모두 대응) 워밍업; 동일 조직 중복 방지
+            let mut seen_orgs = HashSet::new();
+            for slot in ["default", "alt"] {
+                let auth = read_auth_fast(slot);
+                if auth.logged_in && !auth.org_id.is_empty() && seen_orgs.insert(auth.org_id.clone()) {
+                    warmup_claude_slot(slot, &shared_state, "haiku_low_warmup", true);
                 }
             }
         }
-        log(&format!(
-            "[타이머 동기화] 성공! '{}' 5시간 한도 타이머 동시 시작됨 (초기화 예정 ~ {})",
-            dst_auth.org_name, exp_hhmm
-        ));
-        notify(
-            "Claude 5시간 타이머 동기화 완료",
-            &format!(
-                "예비 계정({})에 Haiku-Low 호출 1회를 보내 5시간 타이머를 함께 시작했습니다 (~{} 초기화).",
-                dst_auth.org_name, exp_hhmm
-            ),
-            false,
-        );
-    } else if contains_limit_pattern(&out) {
-        let until_ts = parse_cooldown_until(&out);
-        let until_str = fmt_local(until_ts);
-        if let Ok(mut st) = shared_state.lock() {
-            if let Some(cds) = st.as_obj_mut().and_then(|o| o.get_mut("org_cooldowns")).and_then(|v| v.as_obj_mut()) {
-                let mut e = BTreeMap::new();
-                e.insert("orgName".into(), Value::Str(dst_auth.org_name.clone()));
-                e.insert("until".into(), Value::Num(until_ts));
-                e.insert("until_str".into(), Value::Str(until_str.clone()));
-                e.insert("reason".into(), Value::Str(out.chars().take(160).collect()));
-                let key = if dst_auth.org_id.is_empty() { dst_slot.to_string() } else { dst_auth.org_id.clone() };
-                cds.insert(key, Value::Obj(e));
+        _ => {
+            // "all" (수동 warmup 등): 설치·로그인된 모든 대상 점검
+            let mut seen_orgs = HashSet::new();
+            for slot in ["default", "alt"] {
+                let auth = read_auth_fast(slot);
+                if auth.logged_in && !auth.org_id.is_empty() && seen_orgs.insert(auth.org_id.clone()) {
+                    warmup_claude_slot(slot, &shared_state, "haiku_low_warmup", true);
+                }
             }
-            save_state_locked(&mut st);
+            warmup_agy_gemini(&shared_state, "manual_warmup(gemini-hydrogen-low)", true);
         }
-        log(&format!(
-            "[타이머 동기화] '{}' 계정이 아직 이전 한도 쿨다운 중입니다 ({} 해제 후 자동 시작 예정)",
-            dst_auth.org_name, until_str
-        ));
-    } else {
-        log(&format!(
-            "[타이머 동기화] Haiku-Low 호출 실패 ({}): {}",
-            dst_slot,
-            out.chars().take(160).collect::<String>()
-        ));
     }
     WARMUP_BUSY.store(false, Ordering::SeqCst);
 }
 
-fn warmup_single_slot(slot: &str, shared_state: &Arc<Mutex<Value>>, source_prefix: &str) {
-    let auth = read_auth_fast(slot);
-    if !auth.logged_in || auth.org_id.is_empty() {
+fn trigger_sync_async(origin: &str, shared_state: &Arc<Mutex<Value>>) {
+    if WARMUP_BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
-    let now = now_ts();
-    let skip = if let Ok(st) = shared_state.lock() {
-        let ws_ok = st
-            .get("window_sync")
-            .and_then(|m| m.get(&auth.org_id))
-            .and_then(|e| e.get("expires_at"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0)
-            > now;
-        let cd_ok = st
-            .get("org_cooldowns")
-            .and_then(|m| m.get(&auth.org_id))
-            .and_then(|e| e.get("until"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0)
-            > now;
-        ws_ok || cd_ok
-    } else {
-        true
-    };
-    if skip {
-        return;
-    }
-
-    log(&format!(
-        "[부팅 타이머 시작] 계정('{}', {})에 Haiku-Low 1글자 호출 전송...",
-        auth.org_name, slot
-    ));
-    let (ok, out) = ping_haiku_low(slot);
-    if ok {
-        let mut exp_hhmm = String::new();
-        if let Ok(mut st) = shared_state.lock() {
-            mark_window_active(
-                &mut st,
-                &auth.org_id,
-                &auth.org_name,
-                &format!("{}({})", source_prefix, slot),
-            );
-            if let Some(s) = st
-                .get("window_sync")
-                .and_then(|m| m.get(&auth.org_id))
-                .and_then(|e| e.get("expires_str"))
-                .and_then(|x| x.as_str())
-            {
-                if s.len() >= 16 {
-                    exp_hhmm = s[11..16].to_string();
-                }
-            }
-        }
-        log(&format!(
-            "[부팅 타이머 시작] 성공! '{}' 5시간 타이머 시작됨 (초기화 예정 ~ {})",
-            auth.org_name, exp_hhmm
-        ));
-    } else if contains_limit_pattern(&out) {
-        let until_ts = parse_cooldown_until(&out);
-        let until_str = fmt_local(until_ts);
-        if let Ok(mut st) = shared_state.lock() {
-            if let Some(cds) = st.as_obj_mut().and_then(|o| o.get_mut("org_cooldowns")).and_then(|v| v.as_obj_mut()) {
-                let mut e = BTreeMap::new();
-                e.insert("orgName".into(), Value::Str(auth.org_name.clone()));
-                e.insert("until".into(), Value::Num(until_ts));
-                e.insert("until_str".into(), Value::Str(until_str.clone()));
-                e.insert("reason".into(), Value::Str(out.chars().take(160).collect()));
-                cds.insert(auth.org_id.clone(), Value::Obj(e));
-            }
-            save_state_locked(&mut st);
-        }
-        log(&format!(
-            "[부팅 타이머 시작] '{}' 계정이 이전 한도 쿨다운 중입니다 ({} 해제 후 자동 시작 예정)",
-            auth.org_name, until_str
-        ));
-    } else {
-        log(&format!(
-            "[부팅 타이머 시작] Haiku-Low 호출 실패 ({}): {}",
-            slot,
-            out.chars().take(160).collect::<String>()
-        ));
-    }
+    let o = origin.to_string();
+    let st = Arc::clone(shared_state);
+    thread::spawn(move || sync_all_companions(o, st));
 }
 
-fn trigger_boot_warmup_both(shared_state: &Arc<Mutex<Value>>) {
+fn trigger_boot_warmup_all(shared_state: &Arc<Mutex<Value>>) {
     let st = Arc::clone(shared_state);
     thread::spawn(move || {
-        // 재부팅 직후 네트워크가 올라올 수 있도록 짧게 대기
         thread::sleep(std::time::Duration::from_secs(3));
-        let mut started_orgs = Vec::new();
+        let mut started = Vec::new();
+        let mut seen_orgs = HashSet::new();
         for slot in ["default", "alt"] {
-            let before = read_auth_fast(slot);
-            if before.logged_in && !before.org_id.is_empty() {
-                let had_active = st
-                    .lock()
-                    .ok()
-                    .and_then(|s| {
-                        s.get("window_sync")
-                            .and_then(|m| m.get(&before.org_id))
-                            .and_then(|e| e.get("expires_at"))
-                            .and_then(|x| x.as_f64())
-                    })
-                    .unwrap_or(0.0)
-                    > now_ts();
-                warmup_single_slot(slot, &st, "boot_haiku_warmup");
-                let now_active = st
-                    .lock()
-                    .ok()
-                    .and_then(|s| {
-                        s.get("window_sync")
-                            .and_then(|m| m.get(&before.org_id))
-                            .and_then(|e| e.get("expires_at"))
-                            .and_then(|x| x.as_f64())
-                    })
-                    .unwrap_or(0.0)
-                    > now_ts();
-                if !had_active && now_active {
-                    started_orgs.push(before.org_name);
+            let auth = read_auth_fast(slot);
+            if auth.installed && auth.logged_in && !auth.org_id.is_empty() && seen_orgs.insert(auth.org_id.clone()) {
+                if warmup_claude_slot(slot, &st, "boot_haiku_warmup", false) {
+                    started.push(auth.org_name);
                 }
             }
         }
         if warmup_agy_gemini(&st, "boot_warmup(gemini-hydrogen-low)", false) {
-            started_orgs.push(AGY_GEMINI_NAME.to_string());
+            started.push(AGY_GEMINI_NAME.to_string());
         }
-        if !started_orgs.is_empty() {
+        if !started.is_empty() {
             notify(
-                "Claude 부팅 5시간 타이머 자동 시작",
-                &format!("{} 계정에 Haiku-Low 호출을 보내 5시간 타이머를 바로 시작했습니다.", started_orgs.join(", ")),
+                "부팅 5시간 타이머 자동 시작",
+                &format!("{} 타이머를 바로 출발시켰습니다.", started.join(", ")),
                 false,
             );
         }
     });
 }
 
-fn trigger_warmup_async(src_slot: &str, shared_state: &Arc<Mutex<Value>>, allow_login_prompt: bool) {
-    if WARMUP_BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+fn run_login_browser(slot: &str) {
+    let Some(bin) = claude_bin_opt() else {
+        eprintln!("이 PC에 claude CLI가 설치되어 있지 않습니다.");
         return;
-    }
-    let s = src_slot.to_string();
-    let st = Arc::clone(shared_state);
-    thread::spawn(move || warmup_worker(s, st, allow_login_prompt));
+    };
+    let mut cmd = Command::new(bin);
+    configure_slot_cmd(&mut cmd, slot);
+    cmd.args(["auth", "login", "--claudeai"]);
+    let _ = cmd.status();
 }
 
 #[derive(Debug)]
@@ -991,7 +912,10 @@ fn inspect_session_file(jsonl_path: &Path) -> SessionMeta {
 }
 
 fn list_agents(slot: &str) -> Vec<Value> {
-    let mut cmd = Command::new(claude_bin());
+    let Some(bin) = claude_bin_opt() else {
+        return Vec::new();
+    };
+    let mut cmd = Command::new(bin);
     configure_slot_cmd(&mut cmd, slot);
     cmd.args(["agents", "--json", "--all"]);
     if let Ok(out) = cmd.output() {
@@ -1011,17 +935,23 @@ fn detect_slot_fast(org_id: Option<&str>) -> &'static str {
     let def = read_auth_fast("default");
     let alt = read_auth_fast("alt");
     if let Some(oid) = org_id {
-        if alt.org_id == oid && def.org_id != oid {
+        if alt.logged_in && alt.org_id == oid && (!def.logged_in || def.org_id != oid) {
             return "alt";
         }
-        if def.org_id == oid {
+        if def.logged_in && def.org_id == oid {
             return "default";
         }
+    }
+    if !def.logged_in && alt.logged_in {
+        return "alt";
     }
     "default"
 }
 
 fn open_attached_terminal(slot: &str, bg_id: &str, org_name: &str, title: &str, cwd: &str) -> bool {
+    let Some(cbin) = claude_bin_opt() else {
+        return false;
+    };
     if which_bin("gnome-terminal").is_none() {
         log("gnome-terminal을 찾지 못해 창 자동 열기를 건너뜁니다.");
         return false;
@@ -1038,7 +968,7 @@ fn open_attached_terminal(slot: &str, bg_id: &str, org_name: &str, title: &str, 
         shell_quote(org_name),
         shell_quote(bg_id),
         env_prefix,
-        shell_quote(&claude_bin()),
+        shell_quote(&cbin.to_string_lossy()),
         shell_quote(bg_id),
     );
     let mut cmd = Command::new("gnome-terminal");
@@ -1071,10 +1001,7 @@ fn extract_bg_id(text: &str) -> Option<String> {
     let needle = "backgrounded · ";
     if let Some(idx) = text.find(needle) {
         let rest = &text[idx + needle.len()..];
-        let id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_hexdigit())
-            .collect();
+        let id: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
         if id.len() >= 6 {
             return Some(id);
         }
@@ -1083,6 +1010,9 @@ fn extract_bg_id(text: &str) -> Option<String> {
 }
 
 fn perform_failover(jsonl_path: &Path, limit_text: &str, shared_state: &Arc<Mutex<Value>>) {
+    let Some(cbin) = claude_bin_opt() else {
+        return;
+    };
     let meta = inspect_session_file(jsonl_path);
     let src_slot = detect_slot_fast(meta.org_id.as_deref());
     let src_auth = read_auth_fast(src_slot);
@@ -1117,37 +1047,32 @@ fn perform_failover(jsonl_path: &Path, limit_text: &str, shared_state: &Arc<Mute
         meta.session_id, src_slot, src_org_name, limit_text
     ));
 
-    // 백그라운드 에이전트가 멈춰 있으면 안전하게 정지
+    let dst_slot = if src_slot == "default" { "alt" } else { "default" };
+    let dst_auth = read_auth_fast(dst_slot);
+
+    // 예비 Claude 계정이 아예 없는 경우(1계정 전용 환경): 억지로 로그인 브라우저를 띄우지 않고 깔끔히 알림만 표시
+    if !dst_auth.logged_in || (!src_org.is_empty() && dst_auth.org_id == src_org) {
+        let has_agy = agy_bin_opt().is_some();
+        let hint = if has_agy {
+            "등록된 예비 Claude 계정이 없어 자동 전환을 생략했습니다 (Antigravity 사용 가능, 예비 Claude 추가는 'claude-failover login-alt')."
+        } else {
+            "등록된 예비 Claude 계정이 없습니다 (예비 계정 추가 시 'claude-failover login-alt')."
+        };
+        log(&format!("단일 Claude 계정 환경 — 전환 생략: {}", hint));
+        notify("Claude 사용량 한도 도달", hint, true);
+        return;
+    }
+
     for ag in list_agents(src_slot) {
         let same = ag.get("sessionId").and_then(|x| x.as_str()) == Some(meta.session_id.as_str());
         let is_bg = ag.get("kind").and_then(|x| x.as_str()) == Some("background");
         if same && is_bg {
             if let Some(id) = ag.get("id").and_then(|x| x.as_str()) {
                 log(&format!("기존 백그라운드 세션 정지: {} ({})", id, src_slot));
-                let mut cmd = Command::new(claude_bin());
+                let mut cmd = Command::new(&cbin);
                 configure_slot_cmd(&mut cmd, src_slot);
                 let _ = cmd.args(["stop", id]).output();
             }
-        }
-    }
-
-    let dst_slot = if src_slot == "default" { "alt" } else { "default" };
-    let mut dst_auth = read_auth_fast(dst_slot);
-
-    // Antigravity Gemini 5시간 타이머도 비어 있으면 함께 시작
-    warmup_agy_gemini(&shared_state, "session_sync(gemini-hydrogen-low)", true);
-    if !dst_auth.logged_in || (!src_org.is_empty() && dst_auth.org_id == src_org) {
-        log(&format!("슬롯 '{}' 브라우저 로그인 요청", dst_slot));
-        notify(
-            "Claude 계정 전환 — 브라우저 승인 필요",
-            "열린 Chrome 창에서 전환할 계정(Team 또는 개인)을 한 번 선택해 주세요. 승인 즉시 작업이 자동 재개됩니다.",
-            true,
-        );
-        run_login_browser(dst_slot);
-        dst_auth = read_auth_fast(dst_slot);
-        if !dst_auth.logged_in || (!src_org.is_empty() && dst_auth.org_id == src_org) {
-            log(&format!("슬롯 '{}' 로그인 미완료 또는 동일 조직 — 전환 중단", dst_slot));
-            return;
         }
     }
 
@@ -1183,7 +1108,7 @@ fn perform_failover(jsonl_path: &Path, limit_text: &str, shared_state: &Arc<Mute
         "슬롯 '{}'({})로 세션 자동 재개 실행: cwd={} model={}",
         dst_slot, dst_org_name, cwd, meta.model
     ));
-    let mut cmd = Command::new(claude_bin());
+    let mut cmd = Command::new(&cbin);
     configure_slot_cmd(&mut cmd, dst_slot);
     cmd.current_dir(&cwd).args([
         "--bg",
@@ -1232,7 +1157,7 @@ fn perform_failover(jsonl_path: &Path, limit_text: &str, shared_state: &Arc<Mute
     open_attached_terminal(dst_slot, &new_bg_id, &dst_org_name, &meta.title, &cwd);
 }
 
-fn inspect_line_events(line: &str) -> (bool, Option<String>, Option<String>, Option<String>) {
+fn inspect_claude_line(line: &str) -> (bool, Option<String>, Option<String>, Option<String>) {
     if !line.trim_start().starts_with('{') {
         return (false, None, None, None);
     }
@@ -1286,24 +1211,10 @@ fn inspect_line_events(line: &str) -> (bool, Option<String>, Option<String>, Opt
     (true, org_id, None, None)
 }
 
-fn collect_project_subdirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let root = projects_dir();
-    if let Ok(rd) = fs::read_dir(&root) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                dirs.push(p);
-            }
-        }
-    }
-    dirs
-}
-
-fn process_jsonl_delta(
+fn process_claude_jsonl_delta(
     path: &Path,
     shared_state: &Arc<Mutex<Value>>,
-    saw_activity_slot: &mut Option<&'static str>,
+    saw_origin: &mut Option<&'static str>,
 ) {
     let Ok(meta) = fs::metadata(path) else {
         return;
@@ -1330,7 +1241,7 @@ fn process_jsonl_delta(
     };
     if f.seek(SeekFrom::Start(start)).is_err() {
         return;
-    }
+    };
     let mut buf = Vec::with_capacity((sz - start) as usize);
     if f.read_to_end(&mut buf).is_err() {
         return;
@@ -1351,7 +1262,7 @@ fn process_jsonl_delta(
 
     let chunk = String::from_utf8_lossy(&buf);
     for raw_line in chunk.lines() {
-        let (is_act, org_id, limit_text, event_uid) = inspect_line_events(raw_line);
+        let (is_act, org_id, limit_text, event_uid) = inspect_claude_line(raw_line);
         if org_id.is_some() {
             last_org = org_id;
         }
@@ -1386,9 +1297,85 @@ fn process_jsonl_delta(
         }
     }
 
-    if has_activity && saw_activity_slot.is_none() {
+    if has_activity && saw_origin.is_none() {
         let resolved_org = last_org.or_else(|| inspect_session_file(path).org_id);
-        *saw_activity_slot = Some(detect_slot_fast(resolved_org.as_deref()));
+        *saw_origin = Some(detect_slot_fast(resolved_org.as_deref()));
+    }
+}
+
+fn process_agy_transcript_delta(
+    path: &Path,
+    shared_state: &Arc<Mutex<Value>>,
+    saw_origin: &mut Option<&'static str>,
+) {
+    if AGY_SELF_PING.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let sz = meta.len();
+    let key = path.to_string_lossy().into_owned();
+
+    let prev = if let Ok(st) = shared_state.lock() {
+        st.get("offsets").and_then(|o| o.get(&key)).and_then(|x| x.as_u64())
+    } else {
+        None
+    };
+    let start = match prev {
+        Some(p) if p <= sz => p,
+        _ => 0,
+    };
+    if sz == start {
+        return;
+    }
+
+    let Ok(mut f) = File::open(path) else {
+        return;
+    };
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut buf = Vec::with_capacity((sz - start) as usize);
+    if f.read_to_end(&mut buf).is_err() {
+        return;
+    }
+
+    if let Ok(mut st) = shared_state.lock() {
+        if let Some(offs) = st.as_obj_mut().and_then(|o| o.get_mut("offsets")).and_then(|v| v.as_obj_mut()) {
+            offs.insert(key, Value::Num(sz as f64));
+        }
+    }
+
+    let chunk = String::from_utf8_lossy(&buf);
+    for raw_line in chunk.lines() {
+        if raw_line.contains("Reply with 1 char: .") {
+            continue;
+        }
+        if raw_line.contains("\"USER_INPUT\"") || raw_line.contains("\"PLANNER_RESPONSE\"") {
+            if saw_origin.is_none() {
+                *saw_origin = Some("agy");
+            }
+            break;
+        }
+    }
+}
+
+fn register_agy_conv_watch(watcher: &mut InotifyWatcher, conv_dir: &Path, offs: Option<&mut BTreeMap<String, Value>>) {
+    let sys_dir = conv_dir.join(".system_generated");
+    let logs_dir = sys_dir.join("logs");
+    if conv_dir.is_dir() {
+        watcher.watch_dir(conv_dir, IN_CREATE | IN_MOVED_TO);
+    }
+    if sys_dir.is_dir() {
+        watcher.watch_dir(&sys_dir, IN_CREATE | IN_MOVED_TO);
+    }
+    if logs_dir.is_dir() {
+        watcher.watch_dir(&logs_dir, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+        let tr = logs_dir.join("transcript.jsonl");
+        if let (Some(map), Ok(m)) = (offs, tr.metadata()) {
+            map.insert(tr.to_string_lossy().into_owned(), Value::Num(m.len() as f64));
+        }
     }
 }
 
@@ -1404,22 +1391,44 @@ fn run_daemon() -> i32 {
         }
     };
 
-    let root = projects_dir();
-    let _ = fs::create_dir_all(&root);
-    watcher.watch_dir(&root, IN_CREATE | IN_MOVED_TO);
+    let claude_root = claude_projects_dir();
+    let agy_root = agy_brain_dir();
 
-    // 시작 워터마크 등록: 기존 .jsonl 파일 크기 기록 (과거 한도 로그 재감지 방지)
     if let Ok(mut st) = shared_state.lock() {
         if let Some(offs) = st.as_obj_mut().and_then(|o| o.get_mut("offsets")).and_then(|v| v.as_obj_mut()) {
-            for dir in collect_project_subdirs() {
-                watcher.watch_dir(&dir, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
-                if let Ok(rd) = fs::read_dir(&dir) {
+            // 1) Claude 프로젝트 폴더 감시 (설치/존재 시에만, 없으면 상위 ~/.claude 생길 때도 대비)
+            if claude_bin_opt().is_some() || default_dir().exists() {
+                let _ = fs::create_dir_all(&claude_root);
+                watcher.watch_dir(&claude_root, IN_CREATE | IN_MOVED_TO);
+                if let Ok(rd) = fs::read_dir(&claude_root) {
                     for entry in rd.flatten() {
-                        let p = entry.path();
-                        if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                            if let Ok(m) = p.metadata() {
-                                offs.insert(p.to_string_lossy().into_owned(), Value::Num(m.len() as f64));
+                        let dir = entry.path();
+                        if dir.is_dir() {
+                            watcher.watch_dir(&dir, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+                            if let Ok(sub) = fs::read_dir(&dir) {
+                                for f_ent in sub.flatten() {
+                                    let p = f_ent.path();
+                                    if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                                        if let Ok(m) = p.metadata() {
+                                            offs.insert(p.to_string_lossy().into_owned(), Value::Num(m.len() as f64));
+                                        }
+                                    }
+                                }
                             }
+                        }
+                    }
+                }
+            }
+
+            // 2) Antigravity 대화 폴더 감시 (안티그래비티 단독 환경 포함 양방향 지원)
+            if agy_bin_opt().is_some() || agy_root.exists() {
+                let _ = fs::create_dir_all(&agy_root);
+                watcher.watch_dir(&agy_root, IN_CREATE | IN_MOVED_TO);
+                if let Ok(rd) = fs::read_dir(&agy_root) {
+                    for entry in rd.flatten() {
+                        let conv_dir = entry.path();
+                        if conv_dir.is_dir() {
+                            register_agy_conv_watch(&mut watcher, &conv_dir, Some(offs));
                         }
                     }
                 }
@@ -1428,50 +1437,72 @@ fn run_daemon() -> i32 {
         save_state_locked(&mut st);
     }
 
-    log("claude-auto-failover Rust(inotify) 데몬 시작 완료 (유휴 CPU 0% · 평상시 서브프로세스 0회 · 부팅 시 양쪽 계정 자동 워밍업)");
-    trigger_boot_warmup_both(&shared_state);
+    log("claude-auto-failover Rust(inotify) 범용 데몬 시작 완료 (설치된 도구 자동 감지 · 양방향 동기화)");
+    trigger_boot_warmup_all(&shared_state);
 
     let mut last_real_activity_ts: f64 = 0.0;
 
     loop {
-        // 30초 타임아웃 커널 블로킹 대기 (이벤트 없으면 CPU 0%)
         let events = watcher.wait_events(30_000);
-        let mut saw_activity_slot: Option<&'static str> = None;
+        let mut saw_origin: Option<&'static str> = None;
 
         if !events.is_empty() {
-            let mut changed_files = HashSet::new();
+            let mut claude_files = HashSet::new();
+            let mut agy_files = HashSet::new();
+
             for (path, _mask) in events {
+                let p_str = path.to_string_lossy();
                 if path.is_dir() {
-                    watcher.watch_dir(&path, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
-                } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                    changed_files.insert(path);
+                    if p_str.starts_with(&*agy_root.to_string_lossy()) {
+                        register_agy_conv_watch(&mut watcher, &path, None);
+                        watcher.watch_dir(&path, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+                    } else {
+                        watcher.watch_dir(&path, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+                    }
+                } else if p_str.ends_with("/transcript.jsonl") && p_str.starts_with(&*agy_root.to_string_lossy()) {
+                    agy_files.insert(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                    && p_str.starts_with(&*claude_root.to_string_lossy())
+                {
+                    claude_files.insert(path);
                 }
             }
-            for p in changed_files {
-                process_jsonl_delta(&p, &shared_state, &mut saw_activity_slot);
+
+            for p in claude_files {
+                process_claude_jsonl_delta(&p, &shared_state, &mut saw_origin);
+            }
+            for p in agy_files {
+                process_agy_transcript_delta(&p, &shared_state, &mut saw_origin);
             }
         }
 
-        if let Some(slot) = saw_activity_slot {
+        if let Some(origin) = saw_origin {
             last_real_activity_ts = now_ts();
-            trigger_warmup_async(slot, &shared_state, true);
+            trigger_sync_async(origin, &shared_state);
         } else if now_ts() - last_real_activity_ts <= 1800.0 {
-            // 최근 30분 이내 실제 사용자 세션 활동이 있었고, 반대 계정의 한도 쿨다운이 방금 풀렸을 때만 동기화 (새벽 워밍업끼리 핑퐁 방지)
             let now = now_ts();
-            let active_slot = if let Ok(st) = shared_state.lock() {
+            let active_origin = if let Ok(st) = shared_state.lock() {
                 let ws = st.get("window_sync");
                 let mut found: Option<&'static str> = None;
                 for slot in ["default", "alt"] {
                     let auth = read_auth_fast(slot);
-                    if auth.logged_in && !auth.org_id.is_empty() {
+                    if auth.installed && auth.logged_in && !auth.org_id.is_empty() {
                         if let Some(entry) = ws.and_then(|m| m.get(&auth.org_id)) {
                             let exp = entry.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0);
                             let src = entry.get("source").and_then(|x| x.as_str()).unwrap_or("");
-                            let is_real = src.starts_with("active_session") || src.starts_with("failover_resume");
-                            if exp > now && is_real {
+                            if exp > now && (src.starts_with("active_session") || src.starts_with("failover_resume")) {
                                 found = Some(slot);
                                 break;
                             }
+                        }
+                    }
+                }
+                if found.is_none() && agy_bin_opt().is_some() {
+                    if let Some(entry) = ws.and_then(|m| m.get(AGY_GEMINI_KEY)) {
+                        let exp = entry.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let src = entry.get("source").and_then(|x| x.as_str()).unwrap_or("");
+                        if exp > now && src.starts_with("active_session") {
+                            found = Some("agy");
                         }
                     }
                 }
@@ -1479,103 +1510,121 @@ fn run_daemon() -> i32 {
             } else {
                 None
             };
-            if let Some(slot) = active_slot {
-                trigger_warmup_async(slot, &shared_state, false);
+            if let Some(origin) = active_origin {
+                trigger_sync_async(origin, &shared_state);
             }
         }
     }
+}
+
+fn fmt_ws_badge(st: &Value, key: &str, now: f64) -> String {
+    st.get("window_sync")
+        .and_then(|m| m.get(key))
+        .filter(|e| e.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
+        .map(|e| {
+            let s = e.get("started_str").and_then(|x| x.as_str()).unwrap_or("");
+            let ex = e.get("expires_str").and_then(|x| x.as_str()).unwrap_or("");
+            let src = e.get("source").and_then(|x| x.as_str()).unwrap_or("");
+            let s_hm = if s.len() >= 16 { &s[11..16] } else { s };
+            let e_hm = if ex.len() >= 16 { &ex[11..16] } else { ex };
+            format!("[5h 타이머 가동중: {} ~ {} ({})]", s_hm, e_hm, src)
+        })
+        .unwrap_or_else(|| "[5h 타이머 대기]".into())
 }
 
 fn cmd_status() -> i32 {
     ensure_alt_profile();
     let st = load_state();
     let now = now_ts();
-    println!("=== Claude Auto-Failover 슬롯 & 5시간 윈도우 상태 (Rust) ===");
-    for (slot, path) in [("default", default_dir()), ("alt", alt_dir())] {
-        let info = read_auth_fast(slot);
-        let cd_txt = st
-            .get("org_cooldowns")
-            .and_then(|m| m.get(&info.org_id))
-            .filter(|e| e.get("until").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
-            .and_then(|e| e.get("until_str").and_then(|x| x.as_str()))
-            .map(|u| format!(" | [쿨다운 ~ {}]", u))
-            .unwrap_or_default();
+    println!("=== Claude & Antigravity 5시간 윈도우 상태 (Rust Universal) ===");
 
-        let ws_txt = st
-            .get("window_sync")
-            .and_then(|m| m.get(&info.org_id))
-            .filter(|e| e.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
-            .map(|e| {
-                let s = e.get("started_str").and_then(|x| x.as_str()).unwrap_or("");
-                let ex = e.get("expires_str").and_then(|x| x.as_str()).unwrap_or("");
-                let src = e.get("source").and_then(|x| x.as_str()).unwrap_or("");
-                let s_hm = if s.len() >= 16 { &s[11..16] } else { s };
-                let e_hm = if ex.len() >= 16 { &ex[11..16] } else { ex };
-                format!(" | [5h 타이머 가동중: {} ~ {} ({})]", s_hm, e_hm, src)
-            })
-            .unwrap_or_else(|| " | [5h 타이머 대기]".into());
+    if claude_bin_opt().is_none() {
+        println!("  • claude  : 미설치 (건너뜀 — Antigravity 단독 모드로 동작)");
+    } else {
+        for (slot, path) in [("default", default_dir()), ("alt", alt_dir())] {
+            let info = read_auth_fast(slot);
+            let cd_txt = st
+                .get("org_cooldowns")
+                .and_then(|m| m.get(&info.org_id))
+                .filter(|e| e.get("until").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
+                .and_then(|e| e.get("until_str").and_then(|x| x.as_str()))
+                .map(|u| format!(" | [쿨다운 ~ {}]", u))
+                .unwrap_or_default();
 
-        if info.logged_in {
-            println!(
-                "  • {:7} ({}): 로그인됨 | 조직={} | 유형={}{}{}",
-                slot,
-                path.display(),
-                info.org_name,
-                info.sub_type,
-                ws_txt,
-                cd_txt
-            );
-        } else {
-            println!(
-                "  • {:7} ({}): 미로그인 (세션 활동 시 자동 로그인 안내 또는 'claude-failover login-alt')",
-                slot,
-                path.display()
-            );
+            if info.logged_in {
+                let ws_txt = fmt_ws_badge(&st, &info.org_id, now);
+                println!(
+                    "  • {:7} ({}): 로그인됨 | 조직={} | 유형={} | {}{}",
+                    slot,
+                    path.display(),
+                    info.org_name,
+                    info.sub_type,
+                    ws_txt,
+                    cd_txt
+                );
+            } else {
+                println!(
+                    "  • {:7} ({}): 미사용 (단일 계정 모드 — 예비 계정 추가 시 'claude-failover login-alt')",
+                    slot,
+                    path.display()
+                );
+            }
         }
     }
 
-    if agy_bin().is_file() {
-        let agy_ws = st
-            .get("window_sync")
-            .and_then(|m| m.get(AGY_GEMINI_KEY))
-            .filter(|e| e.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
-            .map(|e| {
-                let s = e.get("started_str").and_then(|x| x.as_str()).unwrap_or("");
-                let ex = e.get("expires_str").and_then(|x| x.as_str()).unwrap_or("");
-                let src = e.get("source").and_then(|x| x.as_str()).unwrap_or("");
-                let s_hm = if s.len() >= 16 { &s[11..16] } else { s };
-                let e_hm = if ex.len() >= 16 { &ex[11..16] } else { ex };
-                format!("[5h 타이머 가동중: {} ~ {} ({})]", s_hm, e_hm, src)
-            })
-            .unwrap_or_else(|| "[5h 타이머 대기]".into());
-        println!(
-            "  • {:7} ({}): 설치됨 | 모델=gemini-4-hydrogen-low | {}",
-            "agy",
-            agy_bin().display(),
-            agy_ws
-        );
+    match agy_bin_opt() {
+        Some(bin) => {
+            let ws_txt = fmt_ws_badge(&st, AGY_GEMINI_KEY, now);
+            let cd_txt = st
+                .get("org_cooldowns")
+                .and_then(|m| m.get(AGY_GEMINI_KEY))
+                .filter(|e| e.get("until").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
+                .and_then(|e| e.get("until_str").and_then(|x| x.as_str()))
+                .map(|u| format!(" | [보류 ~ {}]", u))
+                .unwrap_or_default();
+            println!(
+                "  • {:7} ({}): 설치됨 | 모델=gemini-4-hydrogen-low | {}{}",
+                "agy",
+                bin.display(),
+                ws_txt,
+                cd_txt
+            );
+        }
+        None => {
+            println!("  • agy     : 미설치 (건너뜀 — Claude 전용 모드로 동작)");
+        }
     }
     0
 }
 
 fn cmd_login_alt() -> i32 {
+    if claude_bin_opt().is_none() {
+        eprintln!("이 PC에는 claude CLI가 설치되어 있지 않습니다.");
+        return 1;
+    }
     ensure_alt_profile();
     let def = read_auth_fast("default");
-    println!("현재 기본(default) 슬롯 조직: {} ({})", def.org_name, def.sub_type);
-    println!("예비(alt) 슬롯에 반대편 계정을 로그인하고 5시간 타이머 동기화를 점검합니다...");
+    if def.logged_in {
+        println!("현재 기본(default) 슬롯 조직: {} ({})", def.org_name, def.sub_type);
+    }
+    println!("예비(alt) 슬롯에 계정을 로그인하고 5시간 타이머 동기화를 점검합니다...");
     run_login_browser("alt");
     let shared = Arc::new(Mutex::new(load_state()));
     WARMUP_BUSY.store(true, Ordering::SeqCst);
-    warmup_worker("default".into(), shared, false);
+    sync_all_companions("all".into(), shared);
     cmd_status()
 }
 
-fn cmd_sync_from(src_slot: &str) -> i32 {
+fn cmd_sync_from(src: &str) -> i32 {
     ensure_alt_profile();
-    let slot = if src_slot == "alt" || src_slot == "pro" { "alt" } else { "default" };
+    let origin = match src {
+        "alt" | "pro" => "alt",
+        "agy" | "gemini" => "agy",
+        _ => "default",
+    };
     let shared = Arc::new(Mutex::new(load_state()));
     WARMUP_BUSY.store(true, Ordering::SeqCst);
-    warmup_worker(slot.into(), shared, false);
+    sync_all_companions(origin.into(), shared);
     0
 }
 
@@ -1583,14 +1632,21 @@ fn cmd_warmup() -> i32 {
     ensure_alt_profile();
     let shared = Arc::new(Mutex::new(load_state()));
     WARMUP_BUSY.store(true, Ordering::SeqCst);
-    warmup_worker("default".into(), shared, true);
+    sync_all_companions("all".into(), shared);
     cmd_status()
 }
 
 fn cmd_open(target_id: Option<&str>) -> i32 {
+    if claude_bin_opt().is_none() {
+        println!("이 PC에는 claude CLI가 설치되어 있지 않습니다.");
+        return 1;
+    }
     ensure_alt_profile();
     let mut best: Option<(u64, &'static str, Value)> = None;
     for slot in ["default", "alt"] {
+        if !read_auth_fast(slot).logged_in {
+            continue;
+        }
         for ag in list_agents(slot) {
             if ag.get("kind").and_then(|x| x.as_str()) != Some("background") {
                 continue;
@@ -1640,7 +1696,7 @@ fn main() {
         Some("open") => cmd_open(args.get(2).map(|s| s.as_str())),
         Some("status") | None => cmd_status(),
         Some("-h") | Some("--help") => {
-            println!("사용법: claude-failover [status|daemon|login-alt|warmup|sync-from <default|alt>|open [id]]");
+            println!("사용법: claude-failover [status|daemon|login-alt|warmup|sync-from <default|alt|agy>|open [id]]");
             0
         }
         Some(other) => {

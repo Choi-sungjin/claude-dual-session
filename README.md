@@ -9,7 +9,8 @@
 - **부팅 & 첫 세션 3중(Team + Pro + Antigravity Gemini) 5시간 타이머 동시 시작**:
   - 재부팅(로그인) 직후 및 첫 세션 시작 시 비어 있는 **Claude Team(`default`) · Claude Pro(`alt`)** 슬롯에는 `Haiku-Low` 1글자 호출(`--no-session-persistence`)을, **Antigravity(`agy`)**에는 가장 가벼운 `gemini-4-hydrogen-low` 1글자 호출을 자동 전송해 3곳의 5시간 한도 타이머를 동시에 출발
   - `agy` 워밍업 직후 생성된 임시 대화 ID는 `agy conversations clean -y <id>`로 즉시 자동 정리해 대화 목록 오염 방지
-  - 터미널 CLI(`session-owner`)·Desktop(`bridge-session`)·`.bashrc`(`sync-from`) 이중 감지 및 새벽 워밍업 핑퐁(Leapfrog) 차단 게이트 적용
+  - 터미널 CLI(`session-owner`)·Desktop(`bridge-session`)·Antigravity(`transcript.jsonl`)·`.bashrc`(`sync-from`) 양방향 감지로 어느 도구를 먼저 쓰든 나머지 로그인된 계정들의 5시간 타이머를 함께 출발
+  - **환경별 자동 적응 (Universal Mode)**: Antigravity 미설치 PC, Claude 단일 계정(팀 또는 개인 1개만 로그인) PC, Antigravity 단독(Claude 미설치) PC 어디에 배포해도 불필요한 브라우저 팝업이나 에러 없이 설치·로그인된 대상만 자동 운영
 - **무인 자동 전환 & 터미널 창 자동 연결**: `5-hour limit` / `weekly limit` 감지 시 반대편 슬롯으로 동일 세션을 `--resume`하고 `gnome-terminal` 창을 자동으로 띄워 `claude attach`까지 연결
 
 ## 빌드 및 systemd 서비스 설치
