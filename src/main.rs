@@ -810,9 +810,15 @@ fn inspect_session_file(jsonl_path: &Path) -> SessionMeta {
         } else if let Some(s) = d.get("agentName").and_then(|x| x.as_str()) {
             meta.title = s.to_string();
         }
-        if d.get("type").and_then(|x| x.as_str()) == Some("bridge-session") {
-            if let Some(s) = d.get("ownerOrganizationUuid").and_then(|x| x.as_str()) {
-                meta.org_id = Some(s.to_string());
+        if matches!(d.get("type").and_then(|x| x.as_str()), Some("bridge-session") | Some("session-owner")) {
+            if let Some(s) = d
+                .get("ownerOrganizationUuid")
+                .or_else(|| d.get("organizationUuid"))
+                .and_then(|x| x.as_str())
+            {
+                if !s.is_empty() {
+                    meta.org_id = Some(s.to_string());
+                }
             }
         }
         if let Some(s) = d.get("message").and_then(|m| m.get("model")).and_then(|x| x.as_str()) {
@@ -1072,8 +1078,12 @@ fn inspect_line_events(line: &str) -> (bool, Option<String>, Option<String>, Opt
         return (false, None, None, None);
     };
     let t = d.get("type").and_then(|x| x.as_str()).unwrap_or("");
-    let org_id = if t == "bridge-session" {
-        d.get("ownerOrganizationUuid").and_then(|x| x.as_str()).map(|s| s.to_string())
+    let org_id = if t == "bridge-session" || t == "session-owner" {
+        d.get("ownerOrganizationUuid")
+            .or_else(|| d.get("organizationUuid"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
     } else {
         None
     };
@@ -1215,7 +1225,8 @@ fn process_jsonl_delta(
     }
 
     if has_activity && saw_activity_slot.is_none() {
-        *saw_activity_slot = Some(detect_slot_fast(last_org.as_deref()));
+        let resolved_org = last_org.or_else(|| inspect_session_file(path).org_id);
+        *saw_activity_slot = Some(detect_slot_fast(resolved_org.as_deref()));
     }
 }
 
@@ -1258,6 +1269,8 @@ fn run_daemon() -> i32 {
     log("claude-auto-failover Rust(inotify) 데몬 시작 완료 (유휴 CPU 0% · 평상시 서브프로세스 0회 · 부팅 시 양쪽 계정 자동 워밍업)");
     trigger_boot_warmup_both(&shared_state);
 
+    let mut last_real_activity_ts: f64 = 0.0;
+
     loop {
         // 30초 타임아웃 커널 블로킹 대기 (이벤트 없으면 CPU 0%)
         let events = watcher.wait_events(30_000);
@@ -1278,9 +1291,10 @@ fn run_daemon() -> i32 {
         }
 
         if let Some(slot) = saw_activity_slot {
+            last_real_activity_ts = now_ts();
             trigger_warmup_async(slot, &shared_state, true);
-        } else {
-            // 30초 타임아웃 점검: 서브프로세스 없이 로컬 파일+메모리만 확인해 쿨다운 해제 직후 자동 동기화
+        } else if now_ts() - last_real_activity_ts <= 1800.0 {
+            // 최근 30분 이내 실제 사용자 세션 활동이 있었고, 반대 계정의 한도 쿨다운이 방금 풀렸을 때만 동기화 (새벽 워밍업끼리 핑퐁 방지)
             let now = now_ts();
             let active_slot = if let Ok(st) = shared_state.lock() {
                 let ws = st.get("window_sync");
@@ -1288,14 +1302,14 @@ fn run_daemon() -> i32 {
                 for slot in ["default", "alt"] {
                     let auth = read_auth_fast(slot);
                     if auth.logged_in && !auth.org_id.is_empty() {
-                        let exp = ws
-                            .and_then(|m| m.get(&auth.org_id))
-                            .and_then(|e| e.get("expires_at"))
-                            .and_then(|x| x.as_f64())
-                            .unwrap_or(0.0);
-                        if exp > now {
-                            found = Some(slot);
-                            break;
+                        if let Some(entry) = ws.and_then(|m| m.get(&auth.org_id)) {
+                            let exp = entry.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let src = entry.get("source").and_then(|x| x.as_str()).unwrap_or("");
+                            let is_real = src.starts_with("active_session") || src.starts_with("failover_resume");
+                            if exp > now && is_real {
+                                found = Some(slot);
+                                break;
+                            }
                         }
                     }
                 }
@@ -1372,6 +1386,15 @@ fn cmd_login_alt() -> i32 {
     cmd_status()
 }
 
+fn cmd_sync_from(src_slot: &str) -> i32 {
+    ensure_alt_profile();
+    let slot = if src_slot == "alt" || src_slot == "pro" { "alt" } else { "default" };
+    let shared = Arc::new(Mutex::new(load_state()));
+    WARMUP_BUSY.store(true, Ordering::SeqCst);
+    warmup_worker(slot.into(), shared, false);
+    0
+}
+
 fn cmd_warmup() -> i32 {
     ensure_alt_profile();
     let shared = Arc::new(Mutex::new(load_state()));
@@ -1429,6 +1452,7 @@ fn main() {
         Some("daemon") => run_daemon(),
         Some("login-alt") => cmd_login_alt(),
         Some("warmup") => cmd_warmup(),
+        Some("sync-from") => cmd_sync_from(args.get(2).map(|s| s.as_str()).unwrap_or("default")),
         Some("open") => cmd_open(args.get(2).map(|s| s.as_str())),
         Some("status") | None => cmd_status(),
         Some("-h") | Some("--help") => {
