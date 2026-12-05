@@ -4,25 +4,44 @@
 
 ## 주요 기능
 
-- **초경량 상주 데몬**: Linux 커널 `inotify` + `poll` 이벤트 대기로 유휴 시 CPU `0%`, 상주 메모리 `~1.5~2.5 MB` 수준 유지
-- **평상시 서브프로세스 스폰 `0회`**: 로컬 메타파일(`.claude.json`, `.credentials.json`)을 직접 판독해 불필요한 CLI 호출 스파이크 제거
-- **부팅 시 양쪽 계정 5시간 타이머 즉시 시작**: PC 재부팅(로그인) 직후 개인·팀 두 계정 모두 5시간 타이머가 비어 있으면 즉시 `Haiku-Low` 1글자 호출(`--no-session-persistence`)을 보내 두 계정의 5시간 초기화 시계를 바로 출발
+- **초경량 상주 데몬**: Linux 커널 `inotify` + `poll` 이벤트 대기로 유휴 시 CPU `0%`, 전용 메모리(PSS) `~0.65 MB` 수준 유지
+- **평상시 서브프로세스 스폰 `0회`**: 각 슬롯의 로컬 `.credentials.json` / `.claude.json`을 직접 판독해 불필요한 CLI 스파이크 제거
+- **부팅 & 첫 세션 5시간 타이머 동시 시작**:
+  - 재부팅(로그인) 직후 비어 있는 양쪽 계정에 `Haiku-Low` 1글자 호출(`--no-session-persistence`) 자동 전송
+  - 터미널 CLI(`session-owner`)·Desktop(`bridge-session`)·`.bashrc`(`sync-from`) 이중 감지로 한쪽 세션 실행 즉시 반대편 타이머 출발
+  - 유휴/새벽 시간대 워밍업 타이머 간 연쇄 핑퐁(Leapfrog) 차단 게이트 적용
 - **무인 자동 전환 & 터미널 창 자동 연결**: `5-hour limit` / `weekly limit` 감지 시 반대편 슬롯으로 동일 세션을 `--resume`하고 `gnome-terminal` 창을 자동으로 띄워 `claude attach`까지 연결
 
-## 빌드 및 설치
+## 빌드 및 systemd 서비스 설치
 
 ```bash
 cargo build --release
 install -m 0755 target/release/claude-failover ~/.local/bin/claude-failover
-systemctl --user restart claude-auto-failover.service
+install -Dm 0644 systemd/claude-auto-failover.service ~/.config/systemd/user/claude-auto-failover.service
+systemctl --user daemon-reload
+systemctl --user enable --now claude-auto-failover.service
+```
+
+## 터미널 단축 명령어 (`~/.bashrc`)
+
+```bash
+claude-team() {
+  ("$HOME/.local/bin/claude-failover" sync-from default >/dev/null 2>&1 &)
+  env -u CLAUDE_CONFIG_DIR claude "$@"
+}
+claude-pro() {
+  ("$HOME/.local/bin/claude-failover" sync-from alt >/dev/null 2>&1 &)
+  CLAUDE_CONFIG_DIR="$HOME/.claude-profiles/alt" claude "$@"
+}
 ```
 
 ## CLI 명령어
 
 ```bash
-claude-failover status      # 두 계정 슬롯 및 5시간 타이머 상태 확인
-claude-failover daemon      # 실시간 inotify 감시 데몬 실행
-claude-failover login-alt   # 예비(alt) 슬롯 계정 로그인 및 동기화
-claude-failover warmup      # 반대편 계정에 Haiku-Low 타이머 동기화 1회 실행
-claude-failover open [id]   # 백그라운드 세션을 데스크톱 터미널 창으로 열기
+claude-failover status                    # 두 계정 슬롯 및 5시간 타이머 상태 확인
+claude-failover daemon                    # 실시간 inotify 감시 데몬 실행
+claude-failover login-alt                 # 예비(alt) 슬롯 계정 로그인 및 동기화
+claude-failover warmup                    # 반대편 계정에 Haiku-Low 타이머 동기화 1회 실행
+claude-failover sync-from <default|alt>   # 지정 슬롯 시작 알림 및 반대 슬롯 즉시 동기화
+claude-failover open [id]                 # 백그라운드 세션을 데스크톱 터미널 창으로 열기
 ```

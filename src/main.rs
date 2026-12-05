@@ -1456,7 +1456,7 @@ fn main() {
         Some("open") => cmd_open(args.get(2).map(|s| s.as_str())),
         Some("status") | None => cmd_status(),
         Some("-h") | Some("--help") => {
-            println!("사용법: claude-failover [status|daemon|login-alt|warmup|open [id]]");
+            println!("사용법: claude-failover [status|daemon|login-alt|warmup|sync-from <default|alt>|open [id]]");
             0
         }
         Some(other) => {
