@@ -1,15 +1,15 @@
 # claude-dual-session
 
-외부 크레이트 의존성 없는 순수 Rust + Linux `inotify` 기반 Claude Code 이중 계정(`default` ↔ `alt`) 자동 전환 및 5시간 한도 타이머 동기화 데몬입니다.
+외부 크레이트 의존성 없는 순수 Rust + Linux `inotify` 기반 Claude Code 이중 계정(`default` ↔ `alt`) 자동 전환 및 **Claude(Team·Pro) + Antigravity Gemini** 5시간 한도 타이머 동시 동기화 데몬입니다.
 
 ## 주요 기능
 
 - **초경량 상주 데몬**: Linux 커널 `inotify` + `poll` 이벤트 대기로 유휴 시 CPU `0%`, 전용 메모리(PSS) `~0.65 MB` 수준 유지
 - **평상시 서브프로세스 스폰 `0회`**: 각 슬롯의 로컬 `.credentials.json` / `.claude.json`을 직접 판독해 불필요한 CLI 스파이크 제거
-- **부팅 & 첫 세션 5시간 타이머 동시 시작**:
-  - 재부팅(로그인) 직후 비어 있는 양쪽 계정에 `Haiku-Low` 1글자 호출(`--no-session-persistence`) 자동 전송
-  - 터미널 CLI(`session-owner`)·Desktop(`bridge-session`)·`.bashrc`(`sync-from`) 이중 감지로 한쪽 세션 실행 즉시 반대편 타이머 출발
-  - 유휴/새벽 시간대 워밍업 타이머 간 연쇄 핑퐁(Leapfrog) 차단 게이트 적용
+- **부팅 & 첫 세션 3중(Team + Pro + Antigravity Gemini) 5시간 타이머 동시 시작**:
+  - 재부팅(로그인) 직후 및 첫 세션 시작 시 비어 있는 **Claude Team(`default`) · Claude Pro(`alt`)** 슬롯에는 `Haiku-Low` 1글자 호출(`--no-session-persistence`)을, **Antigravity(`agy`)**에는 가장 가벼운 `gemini-4-hydrogen-low` 1글자 호출을 자동 전송해 3곳의 5시간 한도 타이머를 동시에 출발
+  - `agy` 워밍업 직후 생성된 임시 대화 ID는 `agy conversations clean -y <id>`로 즉시 자동 정리해 대화 목록 오염 방지
+  - 터미널 CLI(`session-owner`)·Desktop(`bridge-session`)·`.bashrc`(`sync-from`) 이중 감지 및 새벽 워밍업 핑퐁(Leapfrog) 차단 게이트 적용
 - **무인 자동 전환 & 터미널 창 자동 연결**: `5-hour limit` / `weekly limit` 감지 시 반대편 슬롯으로 동일 세션을 `--resume`하고 `gnome-terminal` 창을 자동으로 띄워 `claude attach`까지 연결
 
 ## 빌드 및 systemd 서비스 설치

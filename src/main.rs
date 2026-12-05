@@ -109,6 +109,13 @@ fn claude_bin() -> String {
     home_dir().join(".local/bin/claude").to_string_lossy().into_owned()
 }
 
+fn agy_bin() -> PathBuf {
+    home_dir().join(".local/bin/agy")
+}
+
+const AGY_GEMINI_KEY: &str = "agy-gemini";
+const AGY_GEMINI_NAME: &str = "Antigravity Gemini";
+
 fn default_dir() -> PathBuf {
     home_dir().join(".claude")
 }
@@ -455,6 +462,152 @@ fn ping_haiku_low(slot: &str) -> (bool, String) {
     }
 }
 
+fn ping_agy_gemini_low() -> (bool, String) {
+    let bin = agy_bin();
+    if !bin.is_file() {
+        return (false, "agy CLI not found".into());
+    }
+    let cur_path = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let local_bin = home_dir().join(".local/bin");
+
+    let mut cmd = Command::new(&bin);
+    cmd.env("PATH", format!("{}:{}", local_bin.display(), cur_path))
+        .args([
+            "-p",
+            "Reply with 1 char: .",
+            "--model",
+            "gemini-4-hydrogen-low",
+            "--effort",
+            "low",
+            "--disable-slash-commands",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            "30s",
+        ]);
+
+    match cmd.output() {
+        Ok(out) => {
+            let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let combined = format!("{}\n{}", stdout_s, stderr_s).trim().to_string();
+
+            let mut conv_id: Option<String> = None;
+            let mut status_ok = out.status.success();
+            if let Some(v) = json::parse_first_json(&stdout_s) {
+                if let Some(cid) = v.get("conversation_id").and_then(|x| x.as_str()) {
+                    if !cid.is_empty() {
+                        conv_id = Some(cid.to_string());
+                    }
+                }
+                if let Some(st) = v.get("status").and_then(|x| x.as_str()) {
+                    status_ok = status_ok && st.eq_ignore_ascii_case("SUCCESS");
+                }
+            }
+
+            // 사이드바에 워밍업용 '.' 임시 대화가 남지 않도록 즉시 삭제
+            if let Some(cid) = conv_id {
+                let _ = Command::new(&bin)
+                    .env("PATH", format!("{}:{}", local_bin.display(), cur_path))
+                    .args(["conversations", "clean", "-y", &cid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+
+            (status_ok, combined)
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn warmup_agy_gemini(shared_state: &Arc<Mutex<Value>>, source_label: &str, send_toast: bool) -> bool {
+    if !agy_bin().is_file() {
+        return false;
+    }
+    let now = now_ts();
+    let skip = if let Ok(st) = shared_state.lock() {
+        let ws_ok = st
+            .get("window_sync")
+            .and_then(|m| m.get(AGY_GEMINI_KEY))
+            .and_then(|e| e.get("expires_at"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+            > now;
+        let cd_ok = st
+            .get("org_cooldowns")
+            .and_then(|m| m.get(AGY_GEMINI_KEY))
+            .and_then(|e| e.get("until"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+            > now;
+        ws_ok || cd_ok
+    } else {
+        true
+    };
+    if skip {
+        return false;
+    }
+
+    log("[타이머 동기화] Antigravity Gemini(gemini-4-hydrogen-low)에 1글자 워밍업 호출 전송...");
+    let (ok, out) = ping_agy_gemini_low();
+    if ok {
+        let mut exp_hhmm = String::new();
+        if let Ok(mut st) = shared_state.lock() {
+            mark_window_active(&mut st, AGY_GEMINI_KEY, AGY_GEMINI_NAME, source_label);
+            if let Some(s) = st
+                .get("window_sync")
+                .and_then(|m| m.get(AGY_GEMINI_KEY))
+                .and_then(|e| e.get("expires_str"))
+                .and_then(|x| x.as_str())
+            {
+                if s.len() >= 16 {
+                    exp_hhmm = s[11..16].to_string();
+                }
+            }
+        }
+        log(&format!(
+            "[타이머 동기화] 성공! 'Antigravity Gemini' 5시간 한도 타이머 시작됨 (초기화 예정 ~ {}, 임시 대화 정리 완료)",
+            exp_hhmm
+        ));
+        if send_toast {
+            notify(
+                "Antigravity Gemini 5시간 타이머 동기화",
+                &format!("Gemini(Hydrogen-Low) 1글자 호출로 5시간 타이머를 함께 시작했습니다 (~{} 초기화).", exp_hhmm),
+                false,
+            );
+        }
+        true
+    } else {
+        let lower = out.to_ascii_lowercase();
+        if lower.contains("quota") || lower.contains("limit") || lower.contains("exhausted") {
+            let until_ts = now_ts() + 20.0 * 60.0;
+            let until_str = fmt_local(until_ts);
+            if let Ok(mut st) = shared_state.lock() {
+                if let Some(cds) = st.as_obj_mut().and_then(|o| o.get_mut("org_cooldowns")).and_then(|v| v.as_obj_mut()) {
+                    let mut e = BTreeMap::new();
+                    e.insert("orgName".into(), Value::Str(AGY_GEMINI_NAME.into()));
+                    e.insert("until".into(), Value::Num(until_ts));
+                    e.insert("until_str".into(), Value::Str(until_str.clone()));
+                    e.insert("reason".into(), Value::Str(out.chars().take(160).collect()));
+                    cds.insert(AGY_GEMINI_KEY.into(), Value::Obj(e));
+                }
+                save_state_locked(&mut st);
+            }
+            log(&format!(
+                "[타이머 동기화] Antigravity Gemini 한도 쿨다운 대기 (~{})",
+                until_str
+            ));
+        } else {
+            log(&format!(
+                "[타이머 동기화] Antigravity Gemini 호출 실패: {}",
+                out.chars().take(160).collect::<String>()
+            ));
+        }
+        false
+    }
+}
+
 fn run_login_browser(slot: &str) {
     let mut cmd = Command::new(claude_bin());
     configure_slot_cmd(&mut cmd, slot);
@@ -477,6 +630,9 @@ fn warmup_worker(src_slot: String, shared_state: Arc<Mutex<Value>>, allow_login_
 
     let dst_slot = if src_slot == "default" { "alt" } else { "default" };
     let mut dst_auth = read_auth_fast(dst_slot);
+
+    // Antigravity Gemini 5시간 타이머도 비어 있으면 함께 시작
+    warmup_agy_gemini(&shared_state, "session_sync(gemini-hydrogen-low)", true);
 
     let same_org = !src_auth.org_id.is_empty() && dst_auth.org_id == src_auth.org_id;
     if !dst_auth.logged_in || same_org {
@@ -733,6 +889,9 @@ fn trigger_boot_warmup_both(shared_state: &Arc<Mutex<Value>>) {
                 }
             }
         }
+        if warmup_agy_gemini(&st, "boot_warmup(gemini-hydrogen-low)", false) {
+            started_orgs.push(AGY_GEMINI_NAME.to_string());
+        }
         if !started_orgs.is_empty() {
             notify(
                 "Claude 부팅 5시간 타이머 자동 시작",
@@ -974,6 +1133,9 @@ fn perform_failover(jsonl_path: &Path, limit_text: &str, shared_state: &Arc<Mute
 
     let dst_slot = if src_slot == "default" { "alt" } else { "default" };
     let mut dst_auth = read_auth_fast(dst_slot);
+
+    // Antigravity Gemini 5시간 타이머도 비어 있으면 함께 시작
+    warmup_agy_gemini(&shared_state, "session_sync(gemini-hydrogen-low)", true);
     if !dst_auth.logged_in || (!src_org.is_empty() && dst_auth.org_id == src_org) {
         log(&format!("슬롯 '{}' 브라우저 로그인 요청", dst_slot));
         notify(
@@ -1370,6 +1532,28 @@ fn cmd_status() -> i32 {
                 path.display()
             );
         }
+    }
+
+    if agy_bin().is_file() {
+        let agy_ws = st
+            .get("window_sync")
+            .and_then(|m| m.get(AGY_GEMINI_KEY))
+            .filter(|e| e.get("expires_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
+            .map(|e| {
+                let s = e.get("started_str").and_then(|x| x.as_str()).unwrap_or("");
+                let ex = e.get("expires_str").and_then(|x| x.as_str()).unwrap_or("");
+                let src = e.get("source").and_then(|x| x.as_str()).unwrap_or("");
+                let s_hm = if s.len() >= 16 { &s[11..16] } else { s };
+                let e_hm = if ex.len() >= 16 { &ex[11..16] } else { ex };
+                format!("[5h 타이머 가동중: {} ~ {} ({})]", s_hm, e_hm, src)
+            })
+            .unwrap_or_else(|| "[5h 타이머 대기]".into());
+        println!(
+            "  • {:7} ({}): 설치됨 | 모델=gemini-4-hydrogen-low | {}",
+            "agy",
+            agy_bin().display(),
+            agy_ws
+        );
     }
     0
 }
