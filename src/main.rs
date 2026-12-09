@@ -1,7 +1,12 @@
 mod inotify_sys;
 mod json;
 
-use inotify_sys::{InotifyWatcher, IN_CREATE, IN_MODIFY, IN_MOVED_TO};
+use inotify_sys::DirWatcher;
+
+#[cfg(target_os = "macos")]
+const WATCH_BACKEND: &str = "kqueue";
+#[cfg(not(target_os = "macos"))]
+const WATCH_BACKEND: &str = "inotify";
 use json::Value;
 
 use std::collections::{BTreeMap, HashSet};
@@ -167,17 +172,42 @@ fn log(msg: &str) {
     }
 }
 
+fn applescript_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
 fn notify(title: &str, body: &str, critical: bool) {
-    if which_bin("notify-send").is_none() {
+    if which_bin("notify-send").is_some() {
+        let mut cmd = Command::new("notify-send");
+        cmd.arg("-a").arg("Claude Auto-Failover");
+        if critical {
+            cmd.arg("-u").arg("critical");
+        }
+        cmd.arg(title).arg(body);
+        let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
         return;
     }
-    let mut cmd = Command::new("notify-send");
-    cmd.arg("-a").arg("Claude Auto-Failover");
-    if critical {
-        cmd.arg("-u").arg("critical");
+    if which_bin("osascript").is_some() {
+        let script = format!(
+            "display notification {} with title {}",
+            applescript_quote(body),
+            applescript_quote(title)
+        );
+        let _ = Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    cmd.arg(title).arg(body);
-    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 fn shell_quote(s: &str) -> String {
@@ -252,10 +282,10 @@ fn read_auth_fast(slot: &str) -> AuthInfo {
         return info;
     }
     ensure_alt_profile();
-    let (cfg_path, cred_path) = if slot == "alt" {
+    let (slot_cfg, cred_path) = if slot == "alt" {
         (alt_dir().join(".claude.json"), alt_dir().join(".credentials.json"))
     } else {
-        (home_dir().join(".claude.json"), default_dir().join(".credentials.json"))
+        (default_dir().join(".claude.json"), default_dir().join(".credentials.json"))
     };
 
     if let Ok(raw) = fs::read_to_string(&cred_path) {
@@ -279,29 +309,9 @@ fn read_auth_fast(slot: &str) -> AuthInfo {
         }
     }
 
-    if let Ok(raw) = fs::read_to_string(&cfg_path) {
-        if let Ok(v) = json::parse(&raw) {
-            if let Some(oa) = v.get("oauthAccount") {
-                if let Some(s) = oa.get("emailAddress").and_then(|x| x.as_str()) {
-                    info.email = s.to_string();
-                }
-                let cfg_org_id = oa.get("organizationUuid").and_then(|x| x.as_str()).unwrap_or("");
-                if info.org_id.is_empty() && !cfg_org_id.is_empty() {
-                    info.org_id = cfg_org_id.to_string();
-                }
-                if cfg_org_id.is_empty() || cfg_org_id == info.org_id {
-                    if let Some(s) = oa.get("organizationName").and_then(|x| x.as_str()) {
-                        info.org_name = s.to_string();
-                    }
-                }
-                if info.sub_type.is_empty() {
-                    if let Some(s) = oa.get("organizationType").and_then(|x| x.as_str()) {
-                        info.sub_type = s.trim_start_matches("claude_").to_string();
-                    }
-                }
-            }
-        }
-    }
+    // 조직 이름은 자격 증명의 organizationUuid와 같은 파일에서만 가져온다.
+    // ~/.claude.json 은 예전에 로그인했던 팀 조직 이름이 남아 있을 수 있다.
+    fill_profile_for_org(&mut info, &slot_cfg);
 
     if info.org_name.is_empty() {
         info.org_name = if !info.sub_type.is_empty() {
@@ -311,6 +321,68 @@ fn read_auth_fast(slot: &str) -> AuthInfo {
         };
     }
     info
+}
+
+fn oauth_profile(path: &Path) -> Option<(String, String, String, String)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v = json::parse(&raw).ok()?;
+    let oa = v.get("oauthAccount")?;
+    let org_id = oa.get("organizationUuid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let name = oa.get("organizationName").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let email = oa.get("emailAddress").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let org_type = oa.get("organizationType").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if org_id.is_empty() && name.is_empty() && email.is_empty() {
+        return None;
+    }
+    Some((org_id, name, email, org_type))
+}
+
+fn fill_profile_for_org(info: &mut AuthInfo, slot_cfg: &Path) {
+    let mut files = vec![
+        slot_cfg.to_path_buf(),
+        default_dir().join(".claude.json"),
+        home_dir().join(".claude.json"),
+        alt_dir().join(".claude.json"),
+    ];
+    files.dedup();
+    for path in files {
+        let Some((org_id, name, email, org_type)) = oauth_profile(&path) else {
+            continue;
+        };
+        if info.org_id.is_empty() {
+            if path == slot_cfg && !org_id.is_empty() {
+                info.org_id = org_id;
+            } else {
+                continue;
+            }
+        } else if org_id != info.org_id {
+            continue;
+        }
+        if info.email.is_empty() && !email.is_empty() {
+            info.email = email;
+        }
+        if info.org_name.is_empty() && !name.is_empty() {
+            info.org_name = name;
+        }
+        if info.sub_type.is_empty() && !org_type.is_empty() {
+            info.sub_type = org_type.trim_start_matches("claude_").to_string();
+        }
+    }
+}
+
+fn same_account_org() -> Option<String> {
+    let def = read_auth_fast("default");
+    let alt = read_auth_fast("alt");
+    if def.logged_in && alt.logged_in && !def.org_id.is_empty() && def.org_id == alt.org_id {
+        let name = if !def.org_name.is_empty() && !def.org_name.starts_with("default(") {
+            def.org_name
+        } else {
+            alt.org_name
+        };
+        Some(name)
+    } else {
+        None
+    }
 }
 
 fn load_state() -> Value {
@@ -948,53 +1020,75 @@ fn detect_slot_fast(org_id: Option<&str>) -> &'static str {
     "default"
 }
 
-fn open_attached_terminal(slot: &str, bg_id: &str, org_name: &str, title: &str, cwd: &str) -> bool {
-    let Some(cbin) = claude_bin_opt() else {
-        return false;
-    };
-    if which_bin("gnome-terminal").is_none() {
-        log("gnome-terminal을 찾지 못해 창 자동 열기를 건너뜁니다.");
-        return false;
-    }
+fn attach_shell_cmd(slot: &str, bg_id: &str, org_name: &str, cwd: &str) -> Option<String> {
+    let cbin = claude_bin_opt()?;
     let env_prefix = if slot == "alt" {
         format!("CLAUDE_CONFIG_DIR={} ", shell_quote(&alt_dir().to_string_lossy()))
     } else {
         String::new()
     };
-    let win_title = format!("[Claude · {}] {} ({})", org_name, title, bg_id);
-    let inner_cmd = format!(
-        "cd {} 2>/dev/null || true; printf '\\033[1;32m[자동 연결됨]\\033[0m 계정: %s | 세션: %s\\n\\n' {} {}; {}{} attach {}; exec bash",
+    Some(format!(
+        "cd {} 2>/dev/null || true; printf '\\033[1;32m[자동 연결됨]\\033[0m 계정: %s | 세션: %s\\n\\n' {} {}; {}{} attach {}; exec $SHELL",
         shell_quote(cwd),
         shell_quote(org_name),
         shell_quote(bg_id),
         env_prefix,
         shell_quote(&cbin.to_string_lossy()),
         shell_quote(bg_id),
-    );
-    let mut cmd = Command::new("gnome-terminal");
-    cmd.arg(format!("--title={}", win_title))
-        .arg("--")
-        .arg("bash")
-        .arg("-lc")
-        .arg(&inner_cmd)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    ))
+}
+
+fn spawn_detached(cmd: &mut Command) -> Result<(), String> {
     unsafe {
         cmd.pre_exec(|| {
             setsid();
             Ok(())
         });
     }
-    match cmd.spawn() {
-        Ok(_) => {
-            log(&format!("데스크톱 터미널 창 자동 오픈 완료: {}", win_title));
-            true
-        }
-        Err(e) => {
-            log(&format!("터미널 창 오픈 실패: {}", e));
-            false
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn open_attached_terminal(slot: &str, bg_id: &str, org_name: &str, title: &str, cwd: &str) -> bool {
+    let Some(inner_cmd) = attach_shell_cmd(slot, bg_id, org_name, cwd) else {
+        return false;
+    };
+    let win_title = format!("[Claude · {}] {} ({})", org_name, title, bg_id);
+
+    if which_bin("osascript").is_some() && cfg!(target_os = "macos") {
+        let script = format!(
+            "tell application \"Terminal\" to do script {}",
+            applescript_quote(&format!("bash -lc {}", shell_quote(&inner_cmd)))
+        );
+        let mut cmd = Command::new("osascript");
+        cmd.arg("-e").arg(&script);
+        match spawn_detached(&mut cmd) {
+            Ok(()) => {
+                log(&format!("터미널 창 자동 오픈 완료: {}", win_title));
+                return true;
+            }
+            Err(e) => log(&format!("macOS Terminal 오픈 실패: {}", e)),
         }
     }
+
+    if which_bin("gnome-terminal").is_some() {
+        let mut cmd = Command::new("gnome-terminal");
+        cmd.arg(format!("--title={}", win_title))
+            .arg("--")
+            .arg("bash")
+            .arg("-lc")
+            .arg(&inner_cmd);
+        match spawn_detached(&mut cmd) {
+            Ok(()) => {
+                log(&format!("데스크톱 터미널 창 자동 오픈 완료: {}", win_title));
+                return true;
+            }
+            Err(e) => log(&format!("gnome-terminal 오픈 실패: {}", e)),
+        }
+    }
+
+    log("터미널 창을 열 프로그램을 찾지 못했습니다 (macOS Terminal 또는 gnome-terminal).");
+    false
 }
 
 fn extract_bg_id(text: &str) -> Option<String> {
@@ -1361,17 +1455,17 @@ fn process_agy_transcript_delta(
     }
 }
 
-fn register_agy_conv_watch(watcher: &mut InotifyWatcher, conv_dir: &Path, offs: Option<&mut BTreeMap<String, Value>>) {
+fn register_agy_conv_watch(watcher: &mut DirWatcher, conv_dir: &Path, offs: Option<&mut BTreeMap<String, Value>>) {
     let sys_dir = conv_dir.join(".system_generated");
     let logs_dir = sys_dir.join("logs");
     if conv_dir.is_dir() {
-        watcher.watch_dir(conv_dir, IN_CREATE | IN_MOVED_TO);
+        watcher.watch_dir(conv_dir);
     }
     if sys_dir.is_dir() {
-        watcher.watch_dir(&sys_dir, IN_CREATE | IN_MOVED_TO);
+        watcher.watch_dir(&sys_dir);
     }
     if logs_dir.is_dir() {
-        watcher.watch_dir(&logs_dir, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+        watcher.watch_dir(&logs_dir);
         let tr = logs_dir.join("transcript.jsonl");
         if let (Some(map), Ok(m)) = (offs, tr.metadata()) {
             map.insert(tr.to_string_lossy().into_owned(), Value::Num(m.len() as f64));
@@ -1383,10 +1477,10 @@ fn run_daemon() -> i32 {
     ensure_alt_profile();
     let shared_state = Arc::new(Mutex::new(load_state()));
 
-    let mut watcher = match InotifyWatcher::new() {
+    let mut watcher = match DirWatcher::new() {
         Ok(w) => w,
         Err(e) => {
-            log(&format!("inotify 초기화 실패: {}", e));
+            log(&format!("파일 감시 초기화 실패 ({}): {}", WATCH_BACKEND, e));
             return 1;
         }
     };
@@ -1399,12 +1493,12 @@ fn run_daemon() -> i32 {
             // 1) Claude 프로젝트 폴더 감시 (설치/존재 시에만, 없으면 상위 ~/.claude 생길 때도 대비)
             if claude_bin_opt().is_some() || default_dir().exists() {
                 let _ = fs::create_dir_all(&claude_root);
-                watcher.watch_dir(&claude_root, IN_CREATE | IN_MOVED_TO);
+                watcher.watch_dir(&claude_root);
                 if let Ok(rd) = fs::read_dir(&claude_root) {
                     for entry in rd.flatten() {
                         let dir = entry.path();
                         if dir.is_dir() {
-                            watcher.watch_dir(&dir, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+                            watcher.watch_dir(&dir);
                             if let Ok(sub) = fs::read_dir(&dir) {
                                 for f_ent in sub.flatten() {
                                     let p = f_ent.path();
@@ -1423,7 +1517,7 @@ fn run_daemon() -> i32 {
             // 2) Antigravity 대화 폴더 감시 (안티그래비티 단독 환경 포함 양방향 지원)
             if agy_bin_opt().is_some() || agy_root.exists() {
                 let _ = fs::create_dir_all(&agy_root);
-                watcher.watch_dir(&agy_root, IN_CREATE | IN_MOVED_TO);
+                watcher.watch_dir(&agy_root);
                 if let Ok(rd) = fs::read_dir(&agy_root) {
                     for entry in rd.flatten() {
                         let conv_dir = entry.path();
@@ -1437,7 +1531,16 @@ fn run_daemon() -> i32 {
         save_state_locked(&mut st);
     }
 
-    log("claude-auto-failover Rust(inotify) 범용 데몬 시작 완료 (설치된 도구 자동 감지 · 양방향 동기화)");
+    log(&format!(
+        "claude-auto-failover 데몬 시작 완료 ({}, 설치된 도구 자동 감지 · 양방향 동기화)",
+        WATCH_BACKEND
+    ));
+    if let Some(name) = same_account_org() {
+        log(&format!(
+            "두 슬롯이 같은 Claude 조직('{}')입니다. 1글자 동기화와 자동 전환은 생략됩니다. 다른 계정은 'claude-failover login-alt'.",
+            name
+        ));
+    }
     trigger_boot_warmup_all(&shared_state);
 
     let mut last_real_activity_ts: f64 = 0.0;
@@ -1450,14 +1553,14 @@ fn run_daemon() -> i32 {
             let mut claude_files = HashSet::new();
             let mut agy_files = HashSet::new();
 
-            for (path, _mask) in events {
+            for path in events {
                 let p_str = path.to_string_lossy();
                 if path.is_dir() {
                     if p_str.starts_with(&*agy_root.to_string_lossy()) {
                         register_agy_conv_watch(&mut watcher, &path, None);
-                        watcher.watch_dir(&path, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+                        watcher.watch_dir(&path);
                     } else {
-                        watcher.watch_dir(&path, IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+                        watcher.watch_dir(&path);
                     }
                 } else if p_str.ends_with("/transcript.jsonl") && p_str.starts_with(&*agy_root.to_string_lossy()) {
                     agy_files.insert(path);
@@ -1553,10 +1656,12 @@ fn cmd_status() -> i32 {
 
             if info.logged_in {
                 let ws_txt = fmt_ws_badge(&st, &info.org_id, now);
+                let email = if info.email.is_empty() { "-".to_string() } else { info.email };
                 println!(
-                    "  • {:7} ({}): 로그인됨 | 조직={} | 유형={} | {}{}",
+                    "  • {:7} ({}): 로그인됨 | 계정={} | 조직={} | 유형={} | {}{}",
                     slot,
                     path.display(),
+                    email,
                     info.org_name,
                     info.sub_type,
                     ws_txt,
@@ -1569,6 +1674,12 @@ fn cmd_status() -> i32 {
                     path.display()
                 );
             }
+        }
+        if let Some(name) = same_account_org() {
+            println!(
+                "  • 두 슬롯이 같은 조직('{}')입니다. 1글자 동기화와 자동 전환은 나가지 않습니다. 다른 계정으로 'claude-failover login-alt'",
+                name
+            );
         }
     }
 
@@ -1595,6 +1706,59 @@ fn cmd_status() -> i32 {
         }
     }
     0
+}
+
+fn cmd_doctor() -> i32 {
+    println!("claude-failover {} / {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+    println!("감시 방식: {}", WATCH_BACKEND);
+    match claude_bin_opt() {
+        Some(p) => println!("claude: {}", p.display()),
+        None => println!("claude: 없음"),
+    }
+    match agy_bin_opt() {
+        Some(p) => println!("agy: {}", p.display()),
+        None => println!("agy: 없음"),
+    }
+    let code = cmd_status();
+    let uid = libc_getuid();
+    if cfg!(target_os = "macos") {
+        let label = format!("gui/{}/com.claude.failover", uid);
+        let out = Command::new("launchctl").args(["print", &label]).output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let state = text
+                    .lines()
+                    .find(|l| l.contains("state ="))
+                    .map(|l| l.trim())
+                    .unwrap_or("launchd 등록됨");
+                println!("서비스: {}", state);
+            }
+            _ => println!("서비스: 미등록 (저장소에서 ./install.sh)"),
+        }
+    } else if which_bin("systemctl").is_some() {
+        let out = Command::new("systemctl")
+            .args(["--user", "is-active", "claude-auto-failover.service"])
+            .output();
+        match out {
+            Ok(o) => {
+                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                println!(
+                    "서비스: {}",
+                    if s.is_empty() { "알 수 없음".into() } else { s }
+                );
+            }
+            Err(_) => println!("서비스: 확인 실패"),
+        }
+    }
+    code
+}
+
+fn libc_getuid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
 }
 
 fn cmd_login_alt() -> i32 {
@@ -1695,8 +1859,9 @@ fn main() {
         Some("sync-from") => cmd_sync_from(args.get(2).map(|s| s.as_str()).unwrap_or("default")),
         Some("open") => cmd_open(args.get(2).map(|s| s.as_str())),
         Some("status") | None => cmd_status(),
+        Some("doctor") => cmd_doctor(),
         Some("-h") | Some("--help") => {
-            println!("사용법: claude-failover [status|daemon|login-alt|warmup|sync-from <default|alt|agy>|open [id]]");
+            println!("사용법: claude-failover [status|doctor|daemon|login-alt|warmup|sync-from <default|alt|agy>|open [id]]");
             0
         }
         Some(other) => {
