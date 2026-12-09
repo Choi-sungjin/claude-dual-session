@@ -31,7 +31,8 @@ else
   install -m 0644 "$ROOT/systemd/claude-auto-failover.service" \
     "$HOME/.config/systemd/user/claude-auto-failover.service"
   systemctl --user daemon-reload
-  systemctl --user enable --now claude-auto-failover.service
+  systemctl --user enable claude-auto-failover.service
+  systemctl --user restart claude-auto-failover.service
   RC="${HOME}/.bashrc"
 fi
 
@@ -53,11 +54,13 @@ EOF
 touch "$RC"
 MARK_BEGIN="# >>> claude-failover >>>"
 MARK_END="# <<< claude-failover <<<"
-if grep -q "$MARK_BEGIN" "$RC"; then
+OLD_BEGIN="# >>> Claude 계정 단축 명령 >>>"
+OLD_END="# <<< Claude 계정 단축 명령 <<<"
+if grep -q "$MARK_BEGIN" "$RC" || grep -q "$OLD_BEGIN" "$RC"; then
   tmp=$(mktemp)
-  awk -v begin="$MARK_BEGIN" -v end="$MARK_END" '
-    $0 == begin { skip = 1; next }
-    $0 == end { skip = 0; next }
+  awk -v begin="$MARK_BEGIN" -v end="$MARK_END" -v oldb="$OLD_BEGIN" -v olde="$OLD_END" '
+    $0 == begin || $0 == oldb { skip = 1; next }
+    $0 == end || $0 == olde { skip = 0; next }
     skip != 1 { print }
   ' "$RC" > "$tmp"
   printf '\n%s\n' "$SNIP" >> "$tmp"

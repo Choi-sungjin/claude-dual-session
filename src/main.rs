@@ -1144,10 +1144,14 @@ fn perform_failover(jsonl_path: &Path, limit_text: &str, shared_state: &Arc<Mute
     let dst_slot = if src_slot == "default" { "alt" } else { "default" };
     let dst_auth = read_auth_fast(dst_slot);
 
-    // 예비 Claude 계정이 아예 없는 경우(1계정 전용 환경): 억지로 로그인 브라우저를 띄우지 않고 깔끔히 알림만 표시
-    if !dst_auth.logged_in || (!src_org.is_empty() && dst_auth.org_id == src_org) {
+    // 예비 슬롯이 비어 있거나 같은 조직이면 전환하지 않는다.
+    // 세션 파일의 예전 조직 ID와 슬롯 자격 증명이 달라도, 두 슬롯 자격 증명이 같으면 같은 계정이다.
+    let same_slot_org = !src_auth.org_id.is_empty() && src_auth.org_id == dst_auth.org_id;
+    if !dst_auth.logged_in || same_slot_org || (!src_org.is_empty() && dst_auth.org_id == src_org) {
         let has_agy = agy_bin_opt().is_some();
-        let hint = if has_agy {
+        let hint = if same_slot_org {
+            "두 슬롯이 같은 Claude 조직이라 자동 전환을 생략했습니다. 다른 계정은 'claude-failover login-alt'."
+        } else if has_agy {
             "등록된 예비 Claude 계정이 없어 자동 전환을 생략했습니다 (Antigravity 사용 가능, 예비 Claude 추가는 'claude-failover login-alt')."
         } else {
             "등록된 예비 Claude 계정이 없습니다 (예비 계정 추가 시 'claude-failover login-alt')."
