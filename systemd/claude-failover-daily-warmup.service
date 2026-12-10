@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude dual-session 1-token warmup for Pro/Team/Antigravity×2 (06:00/11:01/16:02/21:03)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claude-failover-daily-warmup
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

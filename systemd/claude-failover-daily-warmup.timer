@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Claude dual-session warmup every ~5h1m (06:00 / 11:01 / 16:02 / 21:03)
+
+[Timer]
+OnCalendar=*-*-* 06:00:00
+OnCalendar=*-*-* 11:01:00
+OnCalendar=*-*-* 16:02:00
+OnCalendar=*-*-* 21:03:00
+Persistent=true
+Unit=claude-failover-daily-warmup.service
+
+[Install]
+WantedBy=timers.target

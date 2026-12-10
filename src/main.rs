@@ -24,7 +24,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const FIVE_HOURS_SEC: f64 = 5.0 * 3600.0;
 const AGY_GEMINI_KEY: &str = "agy-gemini";
+const AGY_GEMINI_ALT_KEY: &str = "agy-gemini-alt";
 const AGY_GEMINI_NAME: &str = "Antigravity Gemini";
+const AGY_GEMINI_ALT_NAME: &str = "Antigravity Gemini (alt)";
+const AGY_PING_TIMEOUT_SEC: u64 = 45;
 
 const SHARED_ITEMS: &[&str] = &[
     "projects",
@@ -149,6 +152,322 @@ fn claude_projects_dir() -> PathBuf {
 
 fn agy_brain_dir() -> PathBuf {
     home_dir().join(".gemini/antigravity/brain")
+}
+
+fn agy_profiles_root() -> PathBuf {
+    home_dir().join(".agy-profiles")
+}
+
+fn agy_alt_home() -> PathBuf {
+    agy_profiles_root().join("alt")
+}
+
+fn agy_alt_keychain() -> PathBuf {
+    agy_alt_home().join("Library/Keychains/agy-alt.keychain-db")
+}
+
+fn agy_slot_key(slot: &str) -> &'static str {
+    if slot == "agy-alt" {
+        AGY_GEMINI_ALT_KEY
+    } else {
+        AGY_GEMINI_KEY
+    }
+}
+
+fn agy_slot_name(slot: &str) -> &'static str {
+    if slot == "agy-alt" {
+        AGY_GEMINI_ALT_NAME
+    } else {
+        AGY_GEMINI_NAME
+    }
+}
+
+fn login_keychain_path() -> PathBuf {
+    home_dir().join("Library/Keychains/login.keychain-db")
+}
+
+/// macOS에서 Antigravity 2계정 분리를 위한 alt 전용 keychain 준비.
+/// 주의: 여기서는 사용자 keychain 검색 목록을 바꾸지 않는다.
+fn ensure_agy_alt_profile() {
+    if agy_bin_opt().is_none() {
+        return;
+    }
+    let alt = agy_alt_home();
+    let _ = fs::create_dir_all(alt.join("Library/Keychains"));
+    let _ = fs::set_permissions(&alt, fs::Permissions::from_mode(0o700));
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let kc = agy_alt_keychain();
+    if !kc.exists() {
+        let _ = Command::new("security")
+            .args(["create-keychain", "-p", "", &kc.to_string_lossy()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("security")
+            .args(["set-keychain-settings", "-t", "21600", &kc.to_string_lossy()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = Command::new("security")
+        .args(["unlock-keychain", "-p", "", &kc.to_string_lossy()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn configure_agy_cmd(cmd: &mut Command, _slot: &str) {
+    let cur_path = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let local_bin = home_dir().join(".local/bin");
+    cmd.env("PATH", format!("{}:{}", local_bin.display(), cur_path));
+    // HOME 은 바꾸지 않는다. agy go-keyring 은 사용자 keychain 검색 목록을 본다.
+    // agy-alt 는 with_agy_slot_keychains() 로 검색 목록을 alt 전용 keychain 만으로 잠시 전환한다.
+}
+
+fn user_keychain_list() -> Vec<String> {
+    let out = Command::new("security")
+        .args(["list-keychains", "-d", "user"])
+        .output();
+    let Ok(o) = out else {
+        return vec![login_keychain_path().to_string_lossy().into_owned()];
+    };
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let s = line.trim().trim_matches('"');
+        if !s.is_empty() {
+            list.push(s.to_string());
+        }
+    }
+    if list.is_empty() {
+        list.push(login_keychain_path().to_string_lossy().into_owned());
+    }
+    list
+}
+
+fn set_user_keychain_list(paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("security");
+    cmd.args(["list-keychains", "-d", "user", "-s"]);
+    for p in paths {
+        cmd.arg(p);
+    }
+    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// agy-alt 호출 동안만 검색 목록을 alt keychain 단독으로 바꿔 login 계정과 격리한다.
+fn with_agy_slot_keychains<T>(slot: &str, f: impl FnOnce() -> T) -> T {
+    if slot != "agy-alt" || !cfg!(target_os = "macos") {
+        return f();
+    }
+    ensure_agy_alt_profile();
+    let prev = user_keychain_list();
+    let alt_kc = agy_alt_keychain().to_string_lossy().into_owned();
+    let _ = Command::new("security")
+        .args(["unlock-keychain", "-p", "", &alt_kc])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    set_user_keychain_list(&[alt_kc]);
+    let result = f();
+    set_user_keychain_list(&prev);
+    result
+}
+
+fn run_with_timeout(mut cmd: Command, timeout_sec: u64) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Err(e.to_string()),
+    };
+    let started = SystemTime::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child.wait_with_output().map_err(|e| e.to_string());
+            }
+            Ok(None) => {
+                let elapsed = started.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+                if elapsed >= timeout_sec {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timeout after {}s (keychain/auth hang 가능성)", timeout_sec));
+                }
+                thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn is_forbidden_keychain_service(svc: &str) -> bool {
+    // Electron/IDE Safe Storage triggers interactive macOS password popups.
+    // Automated warmup must never touch these.
+    matches!(
+        svc,
+        "Antigravity IDE Safe Storage" | "Gemini Safe Storage" | "Claude Safe Storage"
+    )
+}
+
+fn security_find_password(svc: &str, acct: &str, keychain: Option<&Path>, timeout_sec: u64) -> Option<String> {
+    if is_forbidden_keychain_service(svc) {
+        return None;
+    }
+    // Only Claude Code-credentials* and gemini/antigravity are allowed callers.
+    let mut cmd = Command::new("security");
+    // -w MUST precede the keychain path; otherwise security(1) treats -w as a
+    // keychain name and prints an attribute dump with exit 0.
+    cmd.args(["find-generic-password", "-s", svc, "-a", acct, "-w"]);
+    if let Some(kc) = keychain {
+        cmd.arg(kc);
+    }
+    match run_with_timeout(cmd, timeout_sec) {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() || s.starts_with("keychain:") {
+                None
+            } else {
+                Some(s)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn agy_email_from_keychain_blob(raw: &str) -> String {
+    let payload = if let Some(rest) = raw.strip_prefix("go-keyring-base64:") {
+        match base64_decode(rest) {
+            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            None => return String::new(),
+        }
+    } else {
+        raw.to_string()
+    };
+    if let Ok(v) = json::parse(&payload) {
+        if let Some(email) = v.get("id_token_email").and_then(|x| x.as_str()) {
+            return email.to_string();
+        }
+    }
+    String::new()
+}
+
+/// 아주 작은 base64 디코더 (외부 crate 없이 go-keyring blob용).
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let (a, b, c, d) = (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+        i += 4;
+        if a == b'=' {
+            break;
+        }
+        let av = val(a)?;
+        let bv = val(b)?;
+        out.push((av << 2) | (bv >> 4));
+        if c != b'=' {
+            let cv = val(c)?;
+            out.push(((bv & 0xf) << 4) | (cv >> 2));
+            if d != b'=' {
+                let dv = val(d)?;
+                out.push(((cv & 0x3) << 6) | dv);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, Default)]
+struct AgyAuthInfo {
+    installed: bool,
+    logged_in: bool,
+    email: String,
+}
+
+fn agy_mirror_path(slot: &str) -> PathBuf {
+    if slot == "agy-alt" {
+        state_dir().join("agy-alt.oauth")
+    } else {
+        state_dir().join("agy-default.oauth")
+    }
+}
+
+fn read_agy_auth_fast(slot: &str) -> AgyAuthInfo {
+    let mut info = AgyAuthInfo {
+        installed: agy_bin_opt().is_some(),
+        ..AgyAuthInfo::default()
+    };
+    if !info.installed {
+        return info;
+    }
+    // 1) file mirror first — no security(1) → no popup risk for status/warmup gates
+    let mirror = agy_mirror_path(slot);
+    if let Ok(blob) = fs::read_to_string(&mirror) {
+        let raw = blob.trim();
+        if !raw.starts_with("keychain:") {
+            let email = agy_email_from_keychain_blob(raw);
+            if !email.is_empty() {
+                info.email = email;
+                info.logged_in = true;
+                return info;
+            }
+            if raw.starts_with("go-keyring-base64:") || raw.starts_with('{') {
+                info.logged_in = true;
+                return info;
+            }
+        }
+    }
+    // 2) daily-warmup 메타
+    let meta_path = state_dir().join("agy-accounts.json");
+    if let Ok(raw) = fs::read_to_string(&meta_path) {
+        if let Ok(v) = json::parse(&raw) {
+            if let Some(acc) = v.get("accounts").and_then(|m| m.get(slot)) {
+                if let Some(email) = acc.get("email").and_then(|x| x.as_str()) {
+                    if !email.is_empty() {
+                        info.email = email.to_string();
+                        info.logged_in = true;
+                        return info;
+                    }
+                }
+            }
+        }
+    }
+    // 3) Allowed keychain only: gemini/antigravity (+ agy-alt.keychain-db). Never Safe Storage.
+    if cfg!(target_os = "macos") {
+        let kc = if slot == "agy-alt" {
+            ensure_agy_alt_profile();
+            Some(agy_alt_keychain())
+        } else {
+            None
+        };
+        if let Some(raw) = security_find_password("gemini", "antigravity", kc.as_deref(), 5) {
+            let email = agy_email_from_keychain_blob(&raw);
+            // Persist mirror so subsequent checks skip security.
+            let _ = fs::write(&mirror, &raw);
+            let _ = fs::set_permissions(&mirror, fs::Permissions::from_mode(0o600));
+            info.email = email;
+            info.logged_in = true;
+            return info;
+        }
+    }
+    info
 }
 
 fn state_dir() -> PathBuf {
@@ -557,17 +876,16 @@ fn ping_haiku_low(slot: &str) -> (bool, String) {
     }
 }
 
-fn ping_agy_gemini_low() -> (bool, String) {
+fn ping_agy_gemini_low(slot: &str) -> (bool, String) {
     let Some(bin) = agy_bin_opt() else {
         return (false, "agy CLI not installed".into());
     };
-    let cur_path = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    let local_bin = home_dir().join(".local/bin");
 
-    AGY_SELF_PING.store(true, Ordering::SeqCst);
-    let mut cmd = Command::new(&bin);
-    cmd.env("PATH", format!("{}:{}", local_bin.display(), cur_path))
-        .args([
+    with_agy_slot_keychains(slot, || {
+        AGY_SELF_PING.store(true, Ordering::SeqCst);
+        let mut cmd = Command::new(&bin);
+        configure_agy_cmd(&mut cmd, slot);
+        cmd.args([
             "-p",
             "Reply with 1 char: .",
             "--model",
@@ -581,43 +899,48 @@ fn ping_agy_gemini_low() -> (bool, String) {
             "30s",
         ]);
 
-    let res = match cmd.output() {
-        Ok(out) => {
-            let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let combined = format!("{}\n{}", stdout_s, stderr_s).trim().to_string();
+        let res = match run_with_timeout(cmd, AGY_PING_TIMEOUT_SEC) {
+            Ok(out) => {
+                let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let combined = format!("{}\n{}", stdout_s, stderr_s).trim().to_string();
 
-            let mut conv_id: Option<String> = None;
-            let mut status_ok = out.status.success();
-            if let Some(v) = json::parse_first_json(&stdout_s) {
-                if let Some(cid) = v.get("conversation_id").and_then(|x| x.as_str()) {
-                    if !cid.is_empty() {
-                        conv_id = Some(cid.to_string());
+                let mut conv_id: Option<String> = None;
+                let mut status_ok = out.status.success();
+                if let Some(v) = json::parse_first_json(&stdout_s) {
+                    if let Some(cid) = v.get("conversation_id").and_then(|x| x.as_str()) {
+                        if !cid.is_empty() {
+                            conv_id = Some(cid.to_string());
+                        }
+                    }
+                    if let Some(st) = v.get("status").and_then(|x| x.as_str()) {
+                        status_ok = status_ok && st.eq_ignore_ascii_case("SUCCESS");
                     }
                 }
-                if let Some(st) = v.get("status").and_then(|x| x.as_str()) {
-                    status_ok = status_ok && st.eq_ignore_ascii_case("SUCCESS");
+
+                if let Some(cid) = conv_id {
+                    let mut clean = Command::new(&bin);
+                    configure_agy_cmd(&mut clean, slot);
+                    clean.args(["conversations", "clean", "-y", &cid]);
+                    let _ = run_with_timeout(clean, 15);
                 }
-            }
 
-            if let Some(cid) = conv_id {
-                let _ = Command::new(&bin)
-                    .env("PATH", format!("{}:{}", local_bin.display(), cur_path))
-                    .args(["conversations", "clean", "-y", &cid])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                (status_ok, combined)
             }
-
-            (status_ok, combined)
-        }
-        Err(e) => (false, e.to_string()),
-    };
-    AGY_SELF_PING.store(false, Ordering::SeqCst);
-    res
+            Err(e) => (false, e),
+        };
+        AGY_SELF_PING.store(false, Ordering::SeqCst);
+        res
+    })
 }
 
-fn warmup_claude_slot(slot: &str, shared_state: &Arc<Mutex<Value>>, source_prefix: &str, send_toast: bool) -> bool {
+fn warmup_claude_slot(
+    slot: &str,
+    shared_state: &Arc<Mutex<Value>>,
+    source_prefix: &str,
+    send_toast: bool,
+    force_even_if_active: bool,
+) -> bool {
     let auth = read_auth_fast(slot);
     // Claude가 미설치이거나 해당 슬롯이 비어 있으면(단일 계정 환경 등) 팝업이나 오류 없이 조용히 생략
     if !auth.installed || !auth.logged_in || auth.org_id.is_empty() {
@@ -639,7 +962,13 @@ fn warmup_claude_slot(slot: &str, shared_state: &Arc<Mutex<Value>>, source_prefi
             .and_then(|x| x.as_f64())
             .unwrap_or(0.0)
             > now;
-        ws_ok || cd_ok
+        // 일일 루틴은 이미 열린 윈도우여도 개인/조직 각각 1토큰을 보낸다.
+        // API 한도 쿨다운만은 그대로 존중한다.
+        if force_even_if_active {
+            cd_ok
+        } else {
+            ws_ok || cd_ok
+        }
     } else {
         true
     };
@@ -716,27 +1045,44 @@ fn warmup_claude_slot(slot: &str, shared_state: &Arc<Mutex<Value>>, source_prefi
     }
 }
 
-fn warmup_agy_gemini(shared_state: &Arc<Mutex<Value>>, source_label: &str, send_toast: bool) -> bool {
+fn warmup_agy_gemini(
+    slot: &str,
+    shared_state: &Arc<Mutex<Value>>,
+    source_label: &str,
+    send_toast: bool,
+    force_even_if_active: bool,
+) -> bool {
     if agy_bin_opt().is_none() {
         return false;
     }
+    let auth = read_agy_auth_fast(slot);
+    if !auth.logged_in {
+        return false;
+    }
+    let key = agy_slot_key(slot);
+    let name = agy_slot_name(slot);
     let now = now_ts();
     let skip = if let Ok(st) = shared_state.lock() {
         let ws_ok = st
             .get("window_sync")
-            .and_then(|m| m.get(AGY_GEMINI_KEY))
+            .and_then(|m| m.get(key))
             .and_then(|e| e.get("expires_at"))
             .and_then(|x| x.as_f64())
             .unwrap_or(0.0)
             > now;
         let cd_ok = st
             .get("org_cooldowns")
-            .and_then(|m| m.get(AGY_GEMINI_KEY))
+            .and_then(|m| m.get(key))
             .and_then(|e| e.get("until"))
             .and_then(|x| x.as_f64())
             .unwrap_or(0.0)
             > now;
-        ws_ok || cd_ok
+        // 일일 루틴은 이미 열린 윈도우여도 1토큰을 보낸다. API 한도 쿨다운만 존중.
+        if force_even_if_active {
+            cd_ok
+        } else {
+            ws_ok || cd_ok
+        }
     } else {
         true
     };
@@ -744,15 +1090,23 @@ fn warmup_agy_gemini(shared_state: &Arc<Mutex<Value>>, source_label: &str, send_
         return false;
     }
 
-    log("[타이머 동기화] Antigravity Gemini(gemini-4-hydrogen-low)에 1글자 워밍업 호출 전송...");
-    let (ok, out) = ping_agy_gemini_low();
+    let email_bit = if auth.email.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", auth.email)
+    };
+    log(&format!(
+        "[타이머 동기화] {}{}(gemini-4-hydrogen-low)에 1글자 워밍업 호출 전송...",
+        name, email_bit
+    ));
+    let (ok, out) = ping_agy_gemini_low(slot);
     if ok {
         let mut exp_hhmm = String::new();
         if let Ok(mut st) = shared_state.lock() {
-            mark_window_active(&mut st, AGY_GEMINI_KEY, AGY_GEMINI_NAME, source_label);
+            mark_window_active(&mut st, key, name, source_label);
             if let Some(s) = st
                 .get("window_sync")
-                .and_then(|m| m.get(AGY_GEMINI_KEY))
+                .and_then(|m| m.get(key))
                 .and_then(|e| e.get("expires_str"))
                 .and_then(|x| x.as_str())
             {
@@ -762,21 +1116,29 @@ fn warmup_agy_gemini(shared_state: &Arc<Mutex<Value>>, source_label: &str, send_
             }
         }
         log(&format!(
-            "[타이머 동기화] 성공! 'Antigravity Gemini' 5시간 한도 타이머 시작됨 (초기화 예정 ~ {}, 임시 대화 정리 완료)",
-            exp_hhmm
+            "[타이머 동기화] 성공! '{}' 5시간 한도 타이머 시작됨 (초기화 예정 ~ {}, 임시 대화 정리 완료)",
+            name, exp_hhmm
         ));
         if send_toast {
             notify(
                 "Antigravity Gemini 5시간 타이머 동기화",
-                &format!("Gemini(Hydrogen-Low) 1글자 호출로 5시간 타이머를 함께 시작했습니다 (~{} 초기화).", exp_hhmm),
+                &format!(
+                    "{} Gemini(Hydrogen-Low) 1글자 호출로 5시간 타이머를 함께 시작했습니다 (~{} 초기화).",
+                    name, exp_hhmm
+                ),
                 false,
             );
         }
         true
     } else {
-        // 미로그인/한도 초과 시 무한 재시도 방지를 위해 60분 백오프 기록
+        // 미로그인/한도 초과 시 무한 재시도 방지를 위해 백오프 기록
         let lower = out.to_ascii_lowercase();
-        let backoff_sec = if lower.contains("auth") || lower.contains("login") || lower.contains("sign in") {
+        let backoff_sec = if lower.contains("auth")
+            || lower.contains("login")
+            || lower.contains("sign in")
+            || lower.contains("keychain")
+            || lower.contains("timeout")
+        {
             6.0 * 3600.0
         } else {
             20.0 * 60.0
@@ -786,21 +1148,48 @@ fn warmup_agy_gemini(shared_state: &Arc<Mutex<Value>>, source_label: &str, send_
         if let Ok(mut st) = shared_state.lock() {
             if let Some(cds) = st.as_obj_mut().and_then(|o| o.get_mut("org_cooldowns")).and_then(|v| v.as_obj_mut()) {
                 let mut e = BTreeMap::new();
-                e.insert("orgName".into(), Value::Str(AGY_GEMINI_NAME.into()));
+                e.insert("orgName".into(), Value::Str(name.into()));
                 e.insert("until".into(), Value::Num(until_ts));
                 e.insert("until_str".into(), Value::Str(until_str.clone()));
                 e.insert("reason".into(), Value::Str(out.chars().take(160).collect()));
-                cds.insert(AGY_GEMINI_KEY.into(), Value::Obj(e));
+                cds.insert(key.into(), Value::Obj(e));
             }
             save_state_locked(&mut st);
         }
         log(&format!(
-            "[타이머 동기화] Antigravity Gemini 워밍업 보류 (~{} 까지 대기): {}",
+            "[타이머 동기화] {} 워밍업 보류 (~{} 까지 대기): {}",
+            name,
             until_str,
             out.chars().take(120).collect::<String>()
         ));
         false
     }
+}
+
+fn warmup_all_agy(
+    shared_state: &Arc<Mutex<Value>>,
+    source_label: &str,
+    send_toast: bool,
+    force_even_if_active: bool,
+) -> Vec<String> {
+    let mut sent = Vec::new();
+    for slot in ["agy", "agy-alt"] {
+        if warmup_agy_gemini(
+            slot,
+            shared_state,
+            &format!("{}({})", source_label, slot),
+            send_toast,
+            force_even_if_active,
+        ) {
+            let auth = read_agy_auth_fast(slot);
+            if auth.email.is_empty() {
+                sent.push(agy_slot_name(slot).to_string());
+            } else {
+                sent.push(format!("{}({})", agy_slot_name(slot), auth.email));
+            }
+        }
+    }
+    sent
 }
 
 /// 활성 소스에 맞춰 나머지 설치·로그인된 모든 대상(Claude 슬롯들 + Antigravity)을 워밍업.
@@ -823,14 +1212,16 @@ fn sync_all_companions(origin: String, shared_state: Arc<Mutex<Value>>) {
             let other_auth = read_auth_fast(other);
             // 반대 슬롯이 실제로 다른 조직으로 로그인되어 있을 때만 호출 (1계정만 쓰는 경우 조용히 생략)
             if other_auth.logged_in && !other_auth.org_id.is_empty() && other_auth.org_id != src_auth.org_id {
-                warmup_claude_slot(other, &shared_state, "haiku_low_warmup", true);
+                warmup_claude_slot(other, &shared_state, "haiku_low_warmup", true, false);
             }
-            warmup_agy_gemini(&shared_state, "session_sync(gemini-hydrogen-low)", true);
+            let _ = warmup_all_agy(&shared_state, "session_sync(gemini-hydrogen-low)", true, false);
         }
-        "agy" => {
+        "agy" | "agy-alt" => {
+            let key = agy_slot_key(&origin);
+            let name = agy_slot_name(&origin);
             if agy_bin_opt().is_some() {
                 if let Ok(mut st) = shared_state.lock() {
-                    mark_window_active(&mut st, AGY_GEMINI_KEY, AGY_GEMINI_NAME, "active_session(agy)");
+                    mark_window_active(&mut st, key, name, &format!("active_session({})", origin));
                 }
             }
             // 로그인된 Claude 슬롯들(0개, 1개, 2개 모두 대응) 워밍업; 동일 조직 중복 방지
@@ -838,9 +1229,12 @@ fn sync_all_companions(origin: String, shared_state: Arc<Mutex<Value>>) {
             for slot in ["default", "alt"] {
                 let auth = read_auth_fast(slot);
                 if auth.logged_in && !auth.org_id.is_empty() && seen_orgs.insert(auth.org_id.clone()) {
-                    warmup_claude_slot(slot, &shared_state, "haiku_low_warmup", true);
+                    warmup_claude_slot(slot, &shared_state, "haiku_low_warmup", true, false);
                 }
             }
+            // 반대 agy 슬롯도 함께
+            let other = if origin == "agy-alt" { "agy" } else { "agy-alt" };
+            let _ = warmup_agy_gemini(other, &shared_state, "session_sync(gemini-hydrogen-low)", true, false);
         }
         _ => {
             // "all" (수동 warmup 등): 설치·로그인된 모든 대상 점검
@@ -848,10 +1242,10 @@ fn sync_all_companions(origin: String, shared_state: Arc<Mutex<Value>>) {
             for slot in ["default", "alt"] {
                 let auth = read_auth_fast(slot);
                 if auth.logged_in && !auth.org_id.is_empty() && seen_orgs.insert(auth.org_id.clone()) {
-                    warmup_claude_slot(slot, &shared_state, "haiku_low_warmup", true);
+                    warmup_claude_slot(slot, &shared_state, "haiku_low_warmup", true, false);
                 }
             }
-            warmup_agy_gemini(&shared_state, "manual_warmup(gemini-hydrogen-low)", true);
+            let _ = warmup_all_agy(&shared_state, "manual_warmup(gemini-hydrogen-low)", true, false);
         }
     }
     WARMUP_BUSY.store(false, Ordering::SeqCst);
@@ -875,13 +1269,13 @@ fn trigger_boot_warmup_all(shared_state: &Arc<Mutex<Value>>) {
         for slot in ["default", "alt"] {
             let auth = read_auth_fast(slot);
             if auth.installed && auth.logged_in && !auth.org_id.is_empty() && seen_orgs.insert(auth.org_id.clone()) {
-                if warmup_claude_slot(slot, &st, "boot_haiku_warmup", false) {
+                if warmup_claude_slot(slot, &st, "boot_haiku_warmup", false, false) {
                     started.push(auth.org_name);
                 }
             }
         }
-        if warmup_agy_gemini(&st, "boot_warmup(gemini-hydrogen-low)", false) {
-            started.push(AGY_GEMINI_NAME.to_string());
+        for label in warmup_all_agy(&st, "boot_warmup(gemini-hydrogen-low)", false, false) {
+            started.push(label);
         }
         if !started.is_empty() {
             notify(
@@ -1689,21 +2083,48 @@ fn cmd_status() -> i32 {
 
     match agy_bin_opt() {
         Some(bin) => {
-            let ws_txt = fmt_ws_badge(&st, AGY_GEMINI_KEY, now);
-            let cd_txt = st
-                .get("org_cooldowns")
-                .and_then(|m| m.get(AGY_GEMINI_KEY))
-                .filter(|e| e.get("until").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
-                .and_then(|e| e.get("until_str").and_then(|x| x.as_str()))
-                .map(|u| format!(" | [보류 ~ {}]", u))
-                .unwrap_or_default();
-            println!(
-                "  • {:7} ({}): 설치됨 | 모델=gemini-4-hydrogen-low | {}{}",
-                "agy",
-                bin.display(),
-                ws_txt,
-                cd_txt
-            );
+            for slot in ["agy", "agy-alt"] {
+                let key = agy_slot_key(slot);
+                let auth = read_agy_auth_fast(slot);
+                let ws_txt = fmt_ws_badge(&st, key, now);
+                let cd_txt = st
+                    .get("org_cooldowns")
+                    .and_then(|m| m.get(key))
+                    .filter(|e| e.get("until").and_then(|x| x.as_f64()).unwrap_or(0.0) > now)
+                    .and_then(|e| e.get("until_str").and_then(|x| x.as_str()))
+                    .map(|u| format!(" | [보류 ~ {}]", u))
+                    .unwrap_or_default();
+                if auth.logged_in {
+                    let email = if auth.email.is_empty() {
+                        "-".to_string()
+                    } else {
+                        auth.email
+                    };
+                    let where_bit = if slot == "agy-alt" {
+                        agy_alt_home().display().to_string()
+                    } else {
+                        bin.display().to_string()
+                    };
+                    println!(
+                        "  • {:7} ({}): 로그인됨 | 계정={} | 모델=gemini-4-hydrogen-low | {}{}",
+                        slot, where_bit, email, ws_txt, cd_txt
+                    );
+                } else if slot == "agy-alt" {
+                    println!(
+                        "  • {:7} ({}): 미사용 (2번째 Antigravity — 'claude-failover login-agy-alt')",
+                        slot,
+                        agy_alt_home().display()
+                    );
+                } else {
+                    println!(
+                        "  • {:7} ({}): 설치됨·미로그인 | 모델=gemini-4-hydrogen-low | {}{}",
+                        slot,
+                        bin.display(),
+                        ws_txt,
+                        cd_txt
+                    );
+                }
+            }
         }
         None => {
             println!("  • agy     : 미설치 (건너뜀 — Claude 전용 모드로 동작)");
@@ -1785,9 +2206,11 @@ fn cmd_login_alt() -> i32 {
 
 fn cmd_sync_from(src: &str) -> i32 {
     ensure_alt_profile();
+    ensure_agy_alt_profile();
     let origin = match src {
         "alt" | "pro" => "alt",
         "agy" | "gemini" => "agy",
+        "agy-alt" => "agy-alt",
         _ => "default",
     };
     let shared = Arc::new(Mutex::new(load_state()));
@@ -1798,10 +2221,104 @@ fn cmd_sync_from(src: &str) -> i32 {
 
 fn cmd_warmup() -> i32 {
     ensure_alt_profile();
+    ensure_agy_alt_profile();
     let shared = Arc::new(Mutex::new(load_state()));
     WARMUP_BUSY.store(true, Ordering::SeqCst);
     sync_all_companions("all".into(), shared);
     cmd_status()
+}
+
+/// 매일 06:00/11:01/16:02/21:03 루틴: 개인(default) + 조직(alt) + Antigravity×2 각 1토큰.
+/// 이미 5h 윈도우가 열려 있어도 보낸다. API 한도 쿨다운만 건너뛴다.
+fn cmd_warmup_daily() -> i32 {
+    ensure_alt_profile();
+    ensure_agy_alt_profile();
+    let shared = Arc::new(Mutex::new(load_state()));
+    log("[일일 워밍업] 개인·조직·Antigravity(×2)에 1토큰씩 전송 시작");
+    let mut seen_orgs = HashSet::new();
+    let mut sent = Vec::new();
+    for slot in ["default", "alt"] {
+        let auth = read_auth_fast(slot);
+        if !auth.logged_in || auth.org_id.is_empty() || !seen_orgs.insert(auth.org_id.clone()) {
+            continue;
+        }
+        let label = if auth.sub_type.eq_ignore_ascii_case("team") || auth.org_name.to_lowercase().contains("team") {
+            format!("조직({})", auth.org_name)
+        } else {
+            format!("개인({})", auth.org_name)
+        };
+        if warmup_claude_slot(slot, &shared, "daily_haiku_warmup", false, true) {
+            sent.push(label);
+        }
+    }
+    for label in warmup_all_agy(&shared, "daily_warmup(gemini-hydrogen-low)", false, true) {
+        sent.push(label);
+    }
+    if sent.is_empty() {
+        log("[일일 워밍업] 전송된 슬롯 없음 (미설치/미로그인 또는 쿨다운)");
+    } else {
+        log(&format!("[일일 워밍업] 완료: {}", sent.join(", ")));
+        notify(
+            "일일 1토큰 워밍업",
+            &format!("{}에 1토큰씩 보냈습니다.", sent.join(", ")),
+            false,
+        );
+    }
+    cmd_status()
+}
+
+fn cmd_login_agy_alt() -> i32 {
+    if agy_bin_opt().is_none() {
+        eprintln!("이 PC에는 agy CLI가 설치되어 있지 않습니다.");
+        return 1;
+    }
+    ensure_agy_alt_profile();
+    let alt_kc = agy_alt_keychain();
+    println!("Antigravity 예비(alt) keychain: {}", alt_kc.display());
+    println!("기본 계정은 login keychain에 그대로 두고,");
+    println!("여기서는 alt keychain에만 두 번째 Google 계정을 저장합니다 (시크릿 창 권장).");
+    println!("로그인 완료 후 세션을 종료(Ctrl+C 또는 exit)하면 됩니다.");
+    let Some(bin) = agy_bin_opt() else {
+        return 1;
+    };
+    // 검색 목록을 alt 전용으로 잠시 바꿔 go-keyring 이 alt keychain 에 기록하게 함.
+    let status = with_agy_slot_keychains("agy-alt", || {
+        let mut cmd = Command::new(&bin);
+        configure_agy_cmd(&mut cmd, "agy-alt");
+        cmd.status()
+    });
+    // 로그인 직후 keychain → mirror 동기화만 (워밍업은 아래에서)
+    let warmup_script = home_dir().join(".local/bin/claude-failover-daily-warmup");
+    if warmup_script.is_file() {
+        let _ = Command::new(&warmup_script)
+            .arg("--sync-only")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", home_dir().join(".local/bin").display()),
+            )
+            .status();
+    }
+    match status {
+        Ok(s) if s.success() => {
+            let shared = Arc::new(Mutex::new(load_state()));
+            let _ = warmup_agy_gemini("agy-alt", &shared, "login_agy_alt_warmup", false, true);
+            cmd_status()
+        }
+        Ok(s) => {
+            eprintln!(
+                "agy alt 로그인 종료 코드: {:?} (자격 증명 저장 여부는 status 참고)",
+                s.code()
+            );
+            let shared = Arc::new(Mutex::new(load_state()));
+            let _ = warmup_agy_gemini("agy-alt", &shared, "login_agy_alt_warmup", false, true);
+            cmd_status();
+            1
+        }
+        Err(e) => {
+            eprintln!("agy alt 실행 실패: {}", e);
+            1
+        }
+    }
 }
 
 fn cmd_open(target_id: Option<&str>) -> i32 {
@@ -1859,13 +2376,15 @@ fn main() {
     let code = match args.get(1).map(|s| s.as_str()) {
         Some("daemon") => run_daemon(),
         Some("login-alt") => cmd_login_alt(),
+        Some("login-agy-alt") => cmd_login_agy_alt(),
         Some("warmup") => cmd_warmup(),
+        Some("warmup-daily") => cmd_warmup_daily(),
         Some("sync-from") => cmd_sync_from(args.get(2).map(|s| s.as_str()).unwrap_or("default")),
         Some("open") => cmd_open(args.get(2).map(|s| s.as_str())),
         Some("status") | None => cmd_status(),
         Some("doctor") => cmd_doctor(),
         Some("-h") | Some("--help") => {
-            println!("사용법: claude-failover [status|doctor|daemon|login-alt|warmup|sync-from <default|alt|agy>|open [id]]");
+            println!("사용법: claude-failover [status|doctor|daemon|login-alt|login-agy-alt|warmup|warmup-daily|sync-from <default|alt|agy|agy-alt>|open [id]]");
             0
         }
         Some(other) => {

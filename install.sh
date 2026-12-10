@@ -13,26 +13,34 @@ fi
 cargo build --release
 mkdir -p "$HOME/.local/bin" "$HOME/.local/state/claude-failover"
 install -m 0755 "$ROOT/target/release/claude-failover" "$HOME/.local/bin/claude-failover"
+install -m 0755 "$ROOT/scripts/daily-warmup.sh" "$HOME/.local/bin/claude-failover-daily-warmup"
 
 OS=$(uname -s)
 if [ "$OS" = Darwin ]; then
   PLIST_DIR="$HOME/Library/LaunchAgents"
   mkdir -p "$PLIST_DIR"
-  PLIST="$PLIST_DIR/com.claude.failover.plist"
-  sed "s#__HOME__#$HOME#g" "$ROOT/launchd/com.claude.failover.plist" > "$PLIST"
   UID_NUM=$(id -u)
-  launchctl bootout "gui/${UID_NUM}/com.claude.failover" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/${UID_NUM}" "$PLIST"
-  launchctl enable "gui/${UID_NUM}/com.claude.failover" || true
+  for name in com.claude.failover com.claude.failover.daily-warmup; do
+    PLIST="$PLIST_DIR/${name}.plist"
+    sed "s#__HOME__#$HOME#g" "$ROOT/launchd/${name}.plist" > "$PLIST"
+    launchctl bootout "gui/${UID_NUM}/${name}" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/${UID_NUM}" "$PLIST"
+    launchctl enable "gui/${UID_NUM}/${name}" || true
+  done
   launchctl kickstart -k "gui/${UID_NUM}/com.claude.failover" || true
   RC="$HOME/.zshrc"
 else
   mkdir -p "$HOME/.config/systemd/user"
   install -m 0644 "$ROOT/systemd/claude-auto-failover.service" \
     "$HOME/.config/systemd/user/claude-auto-failover.service"
+  install -m 0644 "$ROOT/systemd/claude-failover-daily-warmup.service" \
+    "$HOME/.config/systemd/user/claude-failover-daily-warmup.service"
+  install -m 0644 "$ROOT/systemd/claude-failover-daily-warmup.timer" \
+    "$HOME/.config/systemd/user/claude-failover-daily-warmup.timer"
   systemctl --user daemon-reload
   systemctl --user enable claude-auto-failover.service
   systemctl --user restart claude-auto-failover.service
+  systemctl --user enable --now claude-failover-daily-warmup.timer
   RC="${HOME}/.bashrc"
 fi
 
